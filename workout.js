@@ -1218,9 +1218,12 @@
     const todayStr = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0') + '-' + String(now.getDate()).padStart(2,'0');
     // 이달 필터 여부
     const filterMonth = _attCalMode === 'month';
-    const prefix = _attCalYear + '-' + (_attCalMonth + 1) + '-';
-    // 이달 출석 날짜 Set (unpadded 키: "2026-6-5" 등)
-    const attendedSet = new Set(_attCalDates.filter(d => d.startsWith(prefix)));
+    // 이달 출석 날짜 Set — 저장된 날짜가 "2026-6-5"(0 없음)이든 "2026-06-05"(0 붙음)이든 모두 "2026-6-5" 형태로 통일해서 비교
+    const attendedSet = new Set();
+    _attCalDates.forEach(k => {
+      const p = String(k).split('-');
+      if (p.length === 3 && Number(p[0]) === _attCalYear && Number(p[1]) === _attCalMonth + 1) attendedSet.add(_attCalYear + '-' + (_attCalMonth + 1) + '-' + Number(p[2]));
+    });
     // 달력 셀 생성
     const firstDay = new Date(_attCalYear, _attCalMonth, 1).getDay(); // 0=일
     const lastDate = new Date(_attCalYear, _attCalMonth + 1, 0).getDate();
