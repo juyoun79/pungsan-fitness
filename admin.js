@@ -1728,7 +1728,7 @@
     return String(label || '').replace(/^[^\p{L}\p{N}]+/u, '').trim();
   }
 
-  // ── 같은 프로그램의 "재등록(이어지는 계약)" 묶기 — 오늘 방문 카드와 회원 목록의 상태/잔여 판정이 같은 기준을 쓰도록 한 곳에 모음 ──
+  // ── 같은 프로그램의 "재등록(이어지는 계약)" 묶기 — 오늘 방문 카드의 대표 이용권 표시에 사용 (회원 목록 상태는 아래 _memberProgStates) ──
   // 이어짐 기준: 다음 계약 시작일이 앞 계약 종료일의 다음 날 이전. 시작일/종료일이 없거나 기간이 떨어져 있으면 묶지 않음. 패키지 상품은 묶지 않음
   function _pcNextDay(s) { const p = String(s).split('-').map(Number); return new Date(Date.UTC(p[0], p[1] - 1, p[2] + 1)).toISOString().slice(0, 10); }
   function _pcPad(s) { const p = String(s).split('-'); return p.length === 3 ? p[0] + '-' + p[1].padStart(2, '0') + '-' + p[2].padStart(2, '0') : String(s); }
@@ -1791,6 +1791,69 @@
 
     return { lines, superseded };
   }
+
+  // ── 회원 목록의 프로그램별 상태 ──
+  // 프로그램(헬스/GX/PT...)마다 따로 판정: 패키지·단독 계약을 구분하지 않고 같은 프로그램끼리 모음
+  //  - 유효한 계약이 하나라도 있으면 지난 계약은 무시, 이어지는 계약(다음 시작일 ≤ 앞 종료일+1)은 하나로 합침
+  //  - 유효한 계약이 없으면 "만료"
+  // 반환: [{ progKey, label, key:'ok'|'soon'|'hold'|'end', end, days, nextEnd }]
+  function _memberProgStates(items) {
+    const itemEnd = it => (_isActivelyOnHold(it.data) ? (it.data.activeHold && it.data.activeHold.newEndDate) : it.data.endDate) || null;
+    const byProg = new Map();
+    (items || []).forEach(it => {
+      if (!byProg.has(it.progKey)) byProg.set(it.progKey, []);
+      byProg.get(it.progKey).push(it);
+    });
+    return Array.from(byProg, ([progKey, arr]) => {
+      const label = _tvStripEmoji(REFUND_PROG_NAMES[progKey] || getProgLabel(progKey)) || String(progKey);
+      const valid = arr.filter(it => _dashItemIsValid(it.data));
+      if (!valid.length) {
+        const ends = arr.map(itemEnd).filter(Boolean).map(_pcPad).sort();
+        const end = ends.length ? ends[ends.length - 1] : null;
+        return { progKey, label, key: 'end', end, days: end ? _daysUntil(end) : null, nextEnd: null };
+      }
+      const segs = valid.map(it => {
+        const end = itemEnd(it);
+        return { start: it.data.startDate ? _pcPad(it.data.startDate) : null, end: end ? _pcPad(end) : null, hold: _isActivelyOnHold(it.data) };
+      }).sort((a, b) => (a.start || '9999').localeCompare(b.start || '9999'));
+      const merged = [];
+      segs.forEach(g => {
+        const cur = merged[merged.length - 1];
+        if (cur && cur.start && cur.end && g.start && g.end && /^\d{4}-\d{2}-\d{2}$/.test(cur.end) && _pcNextDay(cur.end) >= g.start) {
+          if (g.end > cur.end) cur.end = g.end;
+          cur.hold = cur.hold || g.hold;
+        } else merged.push({ ...g });
+      });
+      // 가장 먼저 끝나는 계약이 대표 (종료일이 없는 계약만 있으면 그 계약)
+      const dated = merged.filter(g => g.end).sort((a, b) => a.end.localeCompare(b.end));
+      const rep = dated[0] || merged.find(g => g.hold) || merged[0];
+      const days = rep.end ? _daysUntil(rep.end) : null;
+      const later = dated.length > 1 ? dated[dated.length - 1].end : null;
+      const key = rep.hold ? 'hold' : ((days !== null && days <= _expiringThresholdDays) ? 'soon' : 'ok');
+      return { progKey, label, key, end: rep.end, days, nextEnd: (later && later > rep.end) ? later : null };
+    });
+  }
+
+  // 회원 1명이 어떤 상태 필터에 걸리는지 (여러 개에 동시에 걸릴 수 있음)
+  function _memberStatusFlags(progs) {
+    const has = k => progs.some(p => p.key === k);
+    const any = progs.length > 0;
+    const expired = any && progs.every(p => p.key === 'end');
+    return {
+      normal: any && progs.every(p => p.key === 'ok'),
+      hold: has('hold'),
+      expiring: has('soon'),
+      partial: has('end') && !expired,
+      expired
+    };
+  }
+
+  const _MEMBER_PROG_STATUS = {
+    ok:   { label: '정상',     color: '#22c55e', bg: 'rgba(34,197,94,.12)' },
+    soon: { label: '만료임박', color: '#d97706', bg: 'rgba(245,158,11,.15)' },
+    hold: { label: '휴회중',   color: '#1a6fd4', bg: 'rgba(26,111,212,.12)' },
+    end:  { label: '만료',     color: '#ef4444', bg: 'rgba(239,68,68,.12)' }
+  };
 
   // 회원 1명의 "대표 프로그램" 정보 (가장 만료가 임박한 것 하나 + 나머지 개수)
   // 반환: null(등록정보 없음) 또는 { label, start, end, days, hold, expired, more }
@@ -1988,7 +2051,7 @@
   window._tvRefresh = _tvRefresh;
 
   // ── 현황탭 확장통계: 유효회원 수 / 프로그램 구성비율 / 연령별 현황표 / 매출·만료·신규 통계 ──
-  // loadMemberList가 이미 계산해둔 _lastMemberData(gender/age/activeItems/statusKey)를 재사용해서
+  // loadMemberList가 이미 계산해둔 _lastMemberData(gender/age/activeItems/statusFlags)를 재사용해서
   // 동일한 로직을 중복 구현하지 않고 일관된 값을 보장함
   function _dashAgeBucket(age) {
     if (age == null || isNaN(age)) return null;
@@ -2007,8 +2070,7 @@
     return d === null || d >= 0;
   }
 
-  // 유효회원: 회원목록 화면의 statusKey(패키지 중 하나라도 만료되면 전체 만료 취급)와 달리,
-  // 패키지든 개별상품이든 활성 항목 중 "단 하나라도" 유효하면 유효회원으로 집계 (현황탭 전용 정의)
+  // 유효회원: 패키지든 개별상품이든 활성 항목 중 "단 하나라도" 유효하면 유효회원으로 집계
   function _dashMemberIsValid(m) {
     return (m.activeItems || []).some(it => _dashItemIsValid(it.data));
   }
@@ -2139,7 +2201,7 @@
 
     // 만료임박 회원수 (회원목록 화면과 동일 기준 재사용 - 갱신 알림 목적이라 패키지 중 가장 급한 것 기준이 맞음)
     const expiringEl = document.getElementById('admin-expiring-members');
-    if (expiringEl) expiringEl.textContent = memberData.filter(m => m.statusKey === 'expiring').length;
+    if (expiringEl) expiringEl.textContent = memberData.filter(m => m.statusFlags && m.statusFlags.expiring).length;
 
     // 이번 달 순증감 (매출 카드는 _refreshDashRevenue에서 따로 처리)
     const monthPrefix = _todayISO().slice(0, 8); // 'YYYY-MM-' (이미 zero-padded)
@@ -3607,7 +3669,7 @@
       ['birth', '생년월일', 1], ['age', '나이'], ['addr', '주소', 1], ['nick', '닉네임'],
       ['memo', '회원메모', 1], ['joined', '가입일'], ['staff', '담당자']] },
     { id: 'state', label: '회원권 상태', items: [
-      ['status', '상태 (정상/만료임박/휴회중/만료됨)'], ['minEnd', '만료일'], ['remainDays', '잔여일'],
+      ['status', '상태 (프로그램별 정상/만료임박/휴회중/만료)'], ['minEnd', '만료일'], ['remainDays', '잔여일'],
       ['remainCnt', '잔여횟수 (개인수업·그룹수업)']] },
     { id: 'prog', label: '프로그램·계약', items: [['progDetail', '프로그램별 기간·횟수·담당자·계약일']] },
     { id: 'pay', label: '결제', items: [['pay', '결제금액 (현금·카드·계좌) · 미수금']] },
@@ -3625,7 +3687,6 @@
     all: _MX_ALL_IDS
   };
   const _MX_PROG_ORDER = ['헬스', 'GX', 'PT', '기구필라테스개인', '기구필라테스그룹'];
-  const _MX_STATUS_LABEL = { normal: '정상', expiring: '만료임박', hold: '휴회중', expired: '만료됨', none: '계약없음' };
   let _mxState = { range: 'view', mode: 'member', sel: new Set(_MX_PRESETS.manage), busy: false };
 
   function _mxLoadPrefs() {
@@ -3853,7 +3914,6 @@
       if (!x.extra && ctProgramTrainerRequired(x.progKey) && d.trainerId) return ctx.staffName(d.trainerId);
       return d.salesStaffName || x.c.salesStaffName || (d.trainerId ? ctx.staffName(d.trainerId) : '');
     };
-    const minEndOf = m => (m.activeItems || []).map(it => effEnd(it.data)).filter(Boolean).sort()[0] || '';
 
     // 열 정의
     const C = [];
@@ -3871,8 +3931,8 @@
     add('staff', '담당자', r => (r.m.staffIds || []).map(id => ctx.staffName(id)).join(', '));
 
     const dupEnd = !isM && sel.has('progDetail'); // 계약별 줄에는 "종료일" 열이 이미 있으므로 겹치는 만료일 열은 생략
-    add('status', '상태', r => (isM ? (_MX_STATUS_LABEL[r.m.statusKey] || '') : (r.x ? itemStatus(r.x.data) : '')));
-    if (!dupEnd) add('minEnd', isM ? '만료일(가장 빠른)' : '만료일', r => (isM ? minEndOf(r.m) : (r.x ? effEnd(r.x.data) : '')));
+    add('status', '상태', r => (isM ? (r.m.statusText === '-' ? '계약없음' : (r.m.statusText || '')) : (r.x ? itemStatus(r.x.data) : '')));
+    if (!dupEnd) add('minEnd', isM ? '만료일(가장 빠른)' : '만료일', r => (isM ? (r.m.minEndDate || '') : (r.x ? effEnd(r.x.data) : '')));
     add('remainDays', '잔여일', r => (isM ? (r.m.minRemainDays == null ? '' : r.m.minRemainDays) : (r.x ? daysLeft(effEnd(r.x.data)) : '')));
     if (sel.has('remainCnt')) {
       const tr = r => ctx.trainees[r.m.phone], pg = r => ctx.pg[r.m.phone];
@@ -4218,7 +4278,7 @@
   // ══════════════════════════════════════════════
   function _updateHeaderAlertBadge() {
     if (!_lastMemberData || !_lastMemberData.length) return;
-    const expiring = _lastMemberData.filter(m => m.statusKey === 'expiring').length;
+    const expiring = _lastMemberData.filter(m => m.statusFlags && m.statusFlags.expiring).length;
     const unpaid = _lastMemberData.filter(m => m.hasUnpaid).length;
     const lowRemain = _lastMemberData.filter(m => m.minCountRemain !== null && m.minCountRemain <= 1).length;
     const total = expiring + unpaid + lowRemain;
@@ -4411,36 +4471,29 @@
             }
             const staffIds = Object.keys(staffMap);
 
-            // 필터/정렬용 계산값 미리 뽑아두기 (프로그램 목록/상태/락카배정여부/최소잔여일/만료일)
+            // 필터/정렬용 계산값 미리 뽑아두기 (프로그램 목록/프로그램별 상태/락카배정여부/최소잔여일/만료일)
             const progNames = [];
-            let minRemainDays = null;
             let maxEndDate = null; // 날짜범위 필터(만료일 기준)용 - 가장 늦은 만료일 기준
-            let anyOnHold = false;
-            const chain = _planChains(activeItems); // 재등록으로 이어진 앞 계약은 만료/임박/휴회 판정에서 제외
             activeItems.forEach(it => {
               const label = REFUND_PROG_NAMES[it.progKey] || getProgLabel(it.progKey);
               if (!progNames.includes(label)) progNames.push(label);
-              if (chain.superseded.has(it)) return;
-              const onHold = _isActivelyOnHold(it.data);
-              if (onHold) anyOnHold = true;
-              const endDate = onHold ? (it.data.activeHold && it.data.activeHold.newEndDate) : it.data.endDate;
-              if (endDate) {
-                const d = _daysUntil(endDate);
-                if (d !== null && (minRemainDays === null || d < minRemainDays)) minRemainDays = d;
-                if (!maxEndDate || endDate > maxEndDate) maxEndDate = endDate;
-              }
+              const endDate = _isActivelyOnHold(it.data) ? (it.data.activeHold && it.data.activeHold.newEndDate) : it.data.endDate;
+              if (endDate && (!maxEndDate || endDate > maxEndDate)) maxEndDate = endDate;
             });
-            let statusKey = 'none', statusLabel = '-', statusColor = 'var(--text-hint)';
-            if (activeItems.length > 0) {
-              if (anyOnHold) { statusKey = 'hold'; statusLabel = '⏸️ 휴회중'; statusColor = '#f59e0b'; }
-              else if (minRemainDays !== null && minRemainDays < 0) { statusKey = 'expired'; statusLabel = '만료됨'; statusColor = '#ef4444'; }
-              else if (minRemainDays !== null && minRemainDays <= _expiringThresholdDays) { statusKey = 'expiring'; statusLabel = '⚠️ 만료임박'; statusColor = '#f59e0b'; }
-              else { statusKey = 'normal'; statusLabel = '정상'; statusColor = '#22c55e'; }
-            } else if (outItems.length > 0) {
+            const progStates = _memberProgStates(activeItems);
+            let statusFlags = _memberStatusFlags(progStates);
+            let statusText = progStates.map(p => p.label + ' ' + _MEMBER_PROG_STATUS[p.key].label).join(', ') || '-';
+            // 잔여일/만료일(정렬·엑셀용): 이용 중인 프로그램 중 가장 임박한 것. 전부 끝났으면 끝난 것 중 가장 빠른 것
+            const alive = progStates.filter(p => p.key !== 'end');
+            const nearest = (alive.length ? alive : progStates).filter(p => p.days !== null).sort((x, y) => x.days - y.days)[0] || null;
+            const minRemainDays = nearest ? nearest.days : null;
+            const minEndDate = nearest ? nearest.end : null;
+            if (!activeItems.length && outItems.length > 0) {
               // 활성 항목이 전부 환불/양도로 나간 회원 → 만료됨 (사유 표시). 처리일을 만료일처럼 써서 날짜범위(만료일 기준)에도 걸리게 함
               // 가장 늦은 처리일(같으면 나중에 처리한 것) 기준으로 사유를 정함. 잔여일은 비워둬서 "만료임박순" 정렬에서 뒤로 감
               const last = outItems.slice().sort((a, b) => (a.date || '').localeCompare(b.date || '') || a.ts - b.ts).pop();
-              statusKey = 'expired'; statusLabel = '만료됨 (' + (last.kind === 'refund' ? '환불' : '양도') + ')'; statusColor = '#ef4444';
+              statusText = '만료됨 (' + (last.kind === 'refund' ? '환불' : '양도') + ')';
+              statusFlags = { ...statusFlags, expired: true };
               maxEndDate = last.date || null;
             }
             const lockerAssigned = !!info.lockerKey;
@@ -4459,7 +4512,7 @@
             if (pg && pg.remain != null) countRemains.push(pg.remain);
             const minCountRemain = countRemains.length ? Math.min(...countRemains) : null;
 
-            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, statusKey, statusLabel, statusColor, minRemainDays, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, superseded: chain.superseded, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
+            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, progStates, statusFlags, statusText, minRemainDays, minEndDate, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
           }).catch(() => {
             const pts = localStorage.getItem('points_' + phone) || '0';
             let attendCount = 0;
@@ -4467,7 +4520,7 @@
             const nick = localStorage.getItem('nickname_' + phone) || '-';
             const gender = (info.body && info.body.gender) || info['body/gender'] || null;
             const age = _calcAgeFromBirthAdmin(info.birth);
-            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems: [], hasUnpaid: false, unpaidAmount: 0, joinDate: '-', maxEndDate: null, progNames: [], statusKey: 'none', statusLabel: '-', statusColor: 'var(--text-hint)', minRemainDays: null, lockerAssigned: false, gender, age, lastAttendDate: null, daysSinceLastAttend: null, minCountRemain: null, staffIds: [], regKind: null };
+            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems: [], hasUnpaid: false, unpaidAmount: 0, joinDate: '-', maxEndDate: null, progNames: [], progStates: [], statusFlags: {}, statusText: '-', minRemainDays: null, lockerAssigned: false, gender, age, lastAttendDate: null, daysSinceLastAttend: null, minCountRemain: null, staffIds: [], regKind: null };
           })
         )).then(memberData => {
           _lastMemberData = memberData;
@@ -4509,7 +4562,7 @@
     const f = _memberFilters;
     if (f.program !== 'all') data = data.filter(m => m.progNames.includes(f.program));
     if (f.status === 'valid') data = data.filter(_dashMemberIsValid); // 현황탭 "유효 회원"과 같은 기준
-    else if (f.status !== 'all') data = data.filter(m => m.statusKey === f.status);
+    else if (f.status !== 'all') data = data.filter(m => !!(m.statusFlags && m.statusFlags[f.status]));
     if (f.payment !== 'all') data = data.filter(m => (f.payment === 'unpaid') === m.hasUnpaid);
     if (f.locker !== 'all') data = data.filter(m => (f.locker === 'assigned') === m.lockerAssigned);
     if (f.staff !== 'all') data = data.filter(m => (m.staffIds || []).includes(f.staff));
@@ -4599,7 +4652,7 @@
     const opt = (val, label, current) => `<option value="${val}" ${val===current?'selected':''}>${label}</option>`;
     return `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
       ${sel('mf-program', opt('all','전체 프로그램',f.program)+opt('헬스','헬스',f.program)+opt('GX','GX',f.program)+opt('PT','PT',f.program)+opt('기구필라테스 개인','기구필라테스 개인',f.program)+opt('기구필라테스 그룹','기구필라테스 그룹',f.program))}
-      ${sel('mf-status', opt('all','전체 상태',f.status)+opt('valid','유효회원',f.status)+opt('normal','정상',f.status)+opt('hold','휴회중',f.status)+opt('expiring','만료임박 (' + _expiringThresholdDays + '일 이내)',f.status)+opt('expired','만료됨',f.status))}
+      ${sel('mf-status', opt('all','전체 상태',f.status)+opt('valid','유효회원',f.status)+opt('normal','정상',f.status)+opt('hold','휴회중',f.status)+opt('expiring','만료임박 (' + _expiringThresholdDays + '일 이내)',f.status)+opt('partial','일부 만료',f.status)+opt('expired','만료됨',f.status))}
       ${sel('mf-payment', opt('all','전체 결제상태',f.payment)+opt('paid','완납',f.payment)+opt('unpaid','미수금',f.payment))}
       ${sel('mf-locker', opt('all','전체 락카',f.locker)+opt('assigned','배정됨',f.locker)+opt('unassigned','미배정',f.locker))}
       ${sel('mf-staff', opt('all','전체 담당자',f.staff)+_mfStaffOptions.map(t => opt(t.id, t.name, f.staff)).join(''))}
@@ -4642,29 +4695,26 @@
     }
     const isPc = document.body.classList.contains('pc-mode');
     const rows = memberData.map(m => {
-      const { phone, info, attendCount, pts, nick, activeItems, hasUnpaid, joinDate, progNames, statusLabel, statusColor, lockerAssigned, gender } = m;
+      const { phone, info, attendCount, pts, nick, hasUnpaid, joinDate, progNames, progStates, statusText, statusFlags, lockerAssigned, gender } = m;
       const genderLabel = gender === 'male' ? '남' : (gender === 'female' ? '여' : '-');
 
+      // 잔여 칸과 상태 칸은 프로그램당 한 줄씩, 같은 높이로 맞춰서 나란히 보이게 함 (PC 한 줄, 모바일은 날짜를 아랫줄에)
+      const lineBox = html => `<div style="min-height:${isPc ? 26 : 40}px;white-space:nowrap;line-height:1.4;display:flex;flex-direction:column;justify-content:center;">${html}</div>`;
       const remainParts = [];
-      activeItems.forEach(it => {
-        if (m.superseded && m.superseded.has(it)) return; // 재등록으로 이어진 앞 계약 줄은 숨김 (상태 판정과 같은 기준)
-        const label = REFUND_PROG_NAMES[it.progKey] || getProgLabel(it.progKey);
-        const onHold = _isActivelyOnHold(it.data);
-        const endDate = onHold ? (it.data.activeHold && it.data.activeHold.newEndDate) : it.data.endDate;
-        if (endDate) {
-          const d = _daysUntil(endDate);
-          if (d !== null) {
-            const dLabel = ctProgramIsPeriodBased(it.progKey) ? (' D-' + d) : '';
-            if (isPc) {
-              // PC모드: 프로그램당 한 줄로 표시 (예: "GX D-35 (~2026-08-11)")
-              remainParts.push(`<div style="white-space:nowrap;margin-bottom:4px;">${label}${dLabel} (~${endDate})</div>`);
-            } else {
-              // 모바일: 프로그램명+D-day 한 줄, 종료일 그 아래 한 줄로 나눠서 폭을 덜 차지하게 표시
-              remainParts.push(`<div style="white-space:nowrap;margin-bottom:2px;">${label}${dLabel}</div><div style="white-space:nowrap;color:var(--text-hint);margin-bottom:6px;">(~${endDate})</div>`);
-            }
-          }
-        }
+      const statusParts = [];
+      (progStates || []).forEach(p => {
+        let dLabel = '';
+        if (p.key === 'end') dLabel = (p.days !== null && p.days < 0) ? ' ' + (-p.days) + '일 지남' : '';
+        else if (p.days !== null && ctProgramIsPeriodBased(p.progKey)) dLabel = ' D-' + p.days;
+        const dateText = (p.end ? '(~' + p.end + ')' : '') + (p.nextEnd ? ' 이후 ~' + p.nextEnd : '');
+        remainParts.push(lineBox(isPc
+          ? `<div>${p.label}${dLabel} ${dateText}</div>`
+          : `<div>${p.label}${dLabel}</div><div style="color:var(--text-hint);">${dateText}</div>`));
+        const st = _MEMBER_PROG_STATUS[p.key];
+        statusParts.push(lineBox(`<div><span style="display:inline-block;padding:2px 8px;border-radius:8px;font-size:11.5px;font-weight:700;background:${st.bg};color:${st.color};">${p.label} ${st.label}</span></div>`));
       });
+      // 프로그램 줄이 없는 회원(환불/양도로 모두 나감, 계약 없음)
+      const statusHtml = statusParts.join('') || `<span style="font-weight:600;white-space:nowrap;color:${statusFlags && statusFlags.expired ? '#ef4444' : 'var(--text-hint)'};">${statusText || '-'}</span>`;
 
       const lockerDisplay = lockerAssigned ? info.lockerKey.split('_').pop() + '번' : '미배정';
 
@@ -4677,7 +4727,7 @@
         <td style="padding:10px 8px;color:var(--text);font-size:12px;line-height:1.4;">${remainParts.join('') || '-'}</td>
         <td style="padding:10px 8px;color:var(--text-sub);white-space:nowrap;">${lockerDisplay}</td>
         <td style="padding:10px 8px;font-weight:600;white-space:nowrap;color:${hasUnpaid ? '#ef4444' : '#22c55e'};">${hasUnpaid ? '미수금' : '완납'}</td>
-        <td style="padding:10px 8px;font-weight:600;white-space:nowrap;color:${statusColor};">${statusLabel}</td>
+        <td style="padding:10px 8px;font-size:12px;white-space:nowrap;">${statusHtml}</td>
         <td style="padding:10px 8px;text-align:center;color:var(--text);">${attendCount}</td>
         <td style="padding:10px 8px;text-align:center;color:var(--blue);font-weight:600;">${pts}</td>
         <td style="padding:10px 8px;color:var(--text-hint);white-space:nowrap;">${joinDate}</td>
