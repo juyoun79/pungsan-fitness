@@ -540,15 +540,22 @@
     const newPw = document.getElementById('admin-new-pw').value.trim();
     if (!curPw || !newPw) { showToast('모두 입력해주세요.', 'error'); return; }
     if (newPw.length < 4) { showToast('새 비밀번호는 4자리 이상이어야 해요.', 'error'); return; }
+    const failMsg = '저장에 실패했어요. 인터넷 연결을 확인하고 다시 시도해주세요.';
+    if (!navigator.onLine) { showToast(failMsg, 'error'); return; }
+    // 8초 안에 서버 응답이 없으면 알려줌 (성공 안내 없이 조용히 끝나지 않도록)
+    const timer = setTimeout(() => showToast('아직 저장이 확인되지 않았어요. 인터넷 연결을 확인해주세요.', 'error'), 8000);
     db.ref('admin_config/pw').once('value').then(snap => {
       const adminPw = snap.val() || 'admin123';
       if (curPw !== adminPw) { showToast('현재 비밀번호가 틀렸어요.', 'error'); return; }
-      db.ref('admin_config/pw').set(newPw).then(() => {
+      return db.ref('admin_config/pw').set(newPw).then(() => {
         document.getElementById('admin-cur-pw').value = '';
         document.getElementById('admin-new-pw').value = '';
         showToast('관리자 비밀번호가 변경됐어요!', 'success');
       });
-    });
+    }).catch(err => {
+      console.error('관리자 비밀번호 변경 오류:', err);
+      showToast(failMsg, 'error');
+    }).finally(() => clearTimeout(timer));
   }
 
   // ── 관리자 로그아웃 ──

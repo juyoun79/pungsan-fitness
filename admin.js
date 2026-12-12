@@ -3887,8 +3887,8 @@
       const items = [];
       contractsOf(m.phone).forEach(({ key, c }) => {
         _flattenContractItems(c).forEach(it => items.push({ key, c, progKey: it.progKey, data: it.data, pkgName: it.pkgName, extra: false }));
-        Object.entries(c.extras || {}).forEach(([ek, ed]) => {
-          if (ed && typeof ed === 'object') items.push({ key, c, progKey: 'extra:' + ek, data: ed, pkgName: null, extra: true });
+        Object.entries(c.deleted ? {} : (c.extras || {})).forEach(([ek, ed]) => {
+          if (ed && typeof ed === 'object' && !ed.deleted) items.push({ key, c, progKey: 'extra:' + ek, data: ed, pkgName: null, extra: true });
         });
       });
       const elig = items.filter(x => _isItemEligible(x.data));
@@ -3985,9 +3985,9 @@
       C.push({ h: '락카 종료일', v: r => { const l = lk(r); return l ? (l.endDate || '') : ''; } });
     }
     if (sel.has('cloth')) {
-      const cl = r => latestOf(facts(r.m), 'extra:cloth');
+      const cl = r => _clothLatest(facts(r.m).elig.filter(x => x.progKey === 'extra:cloth').map(x => x.data));
       C.push({ h: '운동복 시작일', v: r => { const x = cl(r); return x ? (x.data.startDate || '') : ''; } });
-      C.push({ h: '운동복 종료일', v: r => { const x = cl(r); return x ? (x.data.endDate || '') : ''; } });
+      C.push({ h: '운동복 종료일', v: r => { const x = cl(r); return x ? x.end : ''; } });
     }
     add('points', '포인트', r => num(r.m.pts));
     add('monthAttend', '이번 달 출석', r => num(r.m.attendCount));
@@ -4155,7 +4155,7 @@
   const DASH_AGE_BUCKETS = ['10대','20대','30대','40대','50대','60대','70대','80대 이상'];
   let _expiringThresholdDays = 7; // 만료임박 기준일수 (설정 탭에서 변경 가능, 기본 7일)
   let _memberFilters = {
-    program: 'all', status: 'all', payment: 'all', locker: 'all', sort: 'none',
+    program: 'all', status: 'all', payment: 'all', locker: 'all', cloth: 'all', sort: 'none',
     gender: 'all', dateBasis: 'none', dateStart: '', dateEnd: '',
     remainMax: 'all', attendGap: 'all', unpaidMin: '', ageBands: new Set(), staff: 'all'
   };
@@ -4326,7 +4326,7 @@
     const input = document.getElementById('member-search');
     if (input) input.value = '';
     _memberFilters = {
-      program: 'all', status: 'all', payment: 'all', locker: 'all', sort: 'none',
+      program: 'all', status: 'all', payment: 'all', locker: 'all', cloth: 'all', sort: 'none',
       gender: 'all', dateBasis: 'none', dateStart: '', dateEnd: '',
       remainMax: 'all', attendGap: 'all', unpaidMin: '', ageBands: new Set(), staff: 'all'
     };
@@ -4498,6 +4498,14 @@
             }
             const lockerAssigned = !!info.lockerKey;
 
+            const clothEntries = [];
+            contractsSnap.forEach(cSnap => {
+              const c = cSnap.val();
+              if (!c.deleted && c.extras && c.extras.cloth) clothEntries.push(c.extras.cloth);
+            });
+            const cloth = _clothLatest(clothEntries);
+            const clothEnd = cloth ? cloth.end : null;
+
             // 성별
             const gender = (info.body && info.body.gender) || info['body/gender'] || null;
 
@@ -4512,7 +4520,7 @@
             if (pg && pg.remain != null) countRemains.push(pg.remain);
             const minCountRemain = countRemains.length ? Math.min(...countRemains) : null;
 
-            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, progStates, statusFlags, statusText, minRemainDays, minEndDate, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
+            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, progStates, statusFlags, statusText, minRemainDays, minEndDate, clothEnd, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
           }).catch(() => {
             const pts = localStorage.getItem('points_' + phone) || '0';
             let attendCount = 0;
@@ -4532,12 +4540,32 @@
     });
   }
 
+  // 운동복 — 삭제/환불/양도를 뺀 기록 중 종료일이 가장 늦은 것 (미리 재등록한 경우 새 기간 기준). 없으면 null
+  function _clothLatest(entries) {
+    let best = null;
+    entries.forEach(e => {
+      if (!e || e.deleted || !_isItemEligible(e)) return;
+      const end = _normalizeImportDate(_normDate(e.endDate));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) return;
+      if (!best || end > best.end) best = { end, data: e };
+    });
+    return best;
+  }
+
+  const CLOTH_EXPIRED_KEEP_DAYS = 30; // 끝난 지 이 기간 안의 운동복만 "만료" 필터에 보여줌
+  function _clothStateOf(days) {
+    if (days === null || days === undefined) return '';
+    if (days < 0) return days >= -CLOTH_EXPIRED_KEEP_DAYS ? 'expired' : 'old';
+    return days <= _expiringThresholdDays ? 'expiring' : 'active';
+  }
+
   // 필터/정렬 드롭다운 값이 바뀔 때 호출 — Firebase 재조회 없이 이미 가져온 데이터로 다시 그림
   function applyMemberFilters() {
     _memberFilters.program   = document.getElementById('mf-program')?.value || 'all';
     _memberFilters.status    = document.getElementById('mf-status')?.value || 'all';
     _memberFilters.payment   = document.getElementById('mf-payment')?.value || 'all';
     _memberFilters.locker    = document.getElementById('mf-locker')?.value || 'all';
+    _memberFilters.cloth     = document.getElementById('mf-cloth')?.value || 'all';
     _memberFilters.sort      = document.getElementById('mf-sort')?.value || 'none';
     _memberFilters.gender    = document.getElementById('mf-gender')?.value || 'all';
     _memberFilters.dateBasis = document.getElementById('mf-date-basis')?.value || 'none';
@@ -4565,6 +4593,13 @@
     else if (f.status !== 'all') data = data.filter(m => !!(m.statusFlags && m.statusFlags[f.status]));
     if (f.payment !== 'all') data = data.filter(m => (f.payment === 'unpaid') === m.hasUnpaid);
     if (f.locker !== 'all') data = data.filter(m => (f.locker === 'assigned') === m.lockerAssigned);
+    const cloth = f.cloth || 'all';
+    if (cloth !== 'all') {
+      data = data.filter(m => {
+        const st = _clothStateOf(_daysUntil(m.clothEnd));
+        return cloth === 'using' ? (st === 'active' || st === 'expiring') : st === cloth;
+      });
+    }
     if (f.staff !== 'all') data = data.filter(m => (m.staffIds || []).includes(f.staff));
     if (f.gender !== 'all') data = data.filter(m => m.gender === f.gender);
     if (f.remainMax !== 'all') {
@@ -4600,7 +4635,9 @@
       });
     }
 
-    if (f.sort === 'expiring') {
+    if (cloth !== 'all' && (f.sort === 'none' || f.sort === 'expiring')) {
+      data.sort((a, b) => (a.clothEnd || '').localeCompare(b.clothEnd || ''));
+    } else if (f.sort === 'expiring') {
       data.sort((a, b) => (a.minRemainDays === null ? Infinity : a.minRemainDays) - (b.minRemainDays === null ? Infinity : b.minRemainDays));
     } else if (f.sort === 'join_new') {
       data.sort((a, b) => (b.joinDate || '').localeCompare(a.joinDate || ''));
@@ -4655,6 +4692,7 @@
       ${sel('mf-status', opt('all','전체 상태',f.status)+opt('valid','유효회원',f.status)+opt('normal','정상',f.status)+opt('hold','휴회중',f.status)+opt('expiring','만료임박 (' + _expiringThresholdDays + '일 이내)',f.status)+opt('partial','일부 만료',f.status)+opt('expired','만료됨',f.status))}
       ${sel('mf-payment', opt('all','전체 결제상태',f.payment)+opt('paid','완납',f.payment)+opt('unpaid','미수금',f.payment))}
       ${sel('mf-locker', opt('all','전체 락카',f.locker)+opt('assigned','배정됨',f.locker)+opt('unassigned','미배정',f.locker))}
+      ${sel('mf-cloth', opt('all','전체 운동복',f.cloth||'all')+opt('using','운동복 이용중',f.cloth)+opt('expiring','운동복 만료임박 (' + _expiringThresholdDays + '일 이내)',f.cloth)+opt('expired','운동복 만료 (' + CLOTH_EXPIRED_KEEP_DAYS + '일 이내)',f.cloth))}
       ${sel('mf-staff', opt('all','전체 담당자',f.staff)+_mfStaffOptions.map(t => opt(t.id, t.name, f.staff)).join(''))}
       ${sel('mf-gender', opt('all','전체 성별',f.gender)+opt('male','남',f.gender)+opt('female','여',f.gender))}
       ${sel('mf-remain', opt('all','전체 잔여횟수',f.remainMax)+opt('3','3회 이하',f.remainMax)+opt('2','2회 이하',f.remainMax)+opt('1','1회 이하',f.remainMax)+opt('0','0회(소진)',f.remainMax))}
@@ -4694,6 +4732,15 @@
       return '<div class="empty-state">조건에 맞는 회원이 없어요</div>';
     }
     const isPc = document.body.classList.contains('pc-mode');
+    const showCloth = !!_memberFilters.cloth && _memberFilters.cloth !== 'all';
+    const clothCell = m => {
+      const days = _daysUntil(m.clothEnd);
+      const st = _clothStateOf(days);
+      const color = st === 'expired' ? '#ef4444;background:rgba(239,68,68,.12)' : (st === 'expiring' ? '#d97706;background:rgba(245,158,11,.15)' : 'var(--text-sub);background:var(--bg)');
+      const label = days < 0 ? (-days) + '일 지남' : (days === 0 ? '오늘' : 'D-' + days);
+      const hold = m.statusFlags && m.statusFlags.hold ? ' <span style="padding:2px 8px;border-radius:8px;font-size:11.5px;font-weight:700;color:var(--text-sub);border:1px solid var(--border);">휴회중</span>' : '';
+      return `<td style="padding:10px 8px;color:var(--text);white-space:nowrap;">~${m.clothEnd} <span style="padding:2px 8px;border-radius:8px;font-size:11.5px;font-weight:700;color:${color};">${label}</span>${hold}</td>`;
+    };
     const rows = memberData.map(m => {
       const { phone, info, attendCount, pts, nick, hasUnpaid, joinDate, progNames, progStates, statusText, statusFlags, lockerAssigned, gender } = m;
       const genderLabel = gender === 'male' ? '남' : (gender === 'female' ? '여' : '-');
@@ -4726,6 +4773,7 @@
         <td style="padding:10px 8px;color:var(--text);white-space:nowrap;">${progNames.join(', ') || '-'}</td>
         <td style="padding:10px 8px;color:var(--text);font-size:12px;line-height:1.4;">${remainParts.join('') || '-'}</td>
         <td style="padding:10px 8px;color:var(--text-sub);white-space:nowrap;">${lockerDisplay}</td>
+        ${showCloth ? clothCell(m) : ''}
         <td style="padding:10px 8px;font-weight:600;white-space:nowrap;color:${hasUnpaid ? '#ef4444' : '#22c55e'};">${hasUnpaid ? '미수금' : '완납'}</td>
         <td style="padding:10px 8px;font-size:12px;white-space:nowrap;">${statusHtml}</td>
         <td style="padding:10px 8px;text-align:center;color:var(--text);">${attendCount}</td>
@@ -4738,7 +4786,7 @@
       <table style="width:100%;border-collapse:collapse;font-size:13px;font-family:'Noto Sans KR',sans-serif;">
         <thead>
           <tr style="border-bottom:2px solid var(--border);background:var(--bg);">
-            ${th('이름')}${th('성별','center')}${th('닉네임')}${th('연락처')}${th('프로그램')}${th('잔여')}${th('락카')}${th('결제상태')}${th('상태')}${th('이번달출석','center')}${th('포인트','center')}${th('가입일')}
+            ${th('이름')}${th('성별','center')}${th('닉네임')}${th('연락처')}${th('프로그램')}${th('잔여')}${th('락카')}${showCloth ? th('👕 운동복') : ''}${th('결제상태')}${th('상태')}${th('이번달출석','center')}${th('포인트','center')}${th('가입일')}
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -4757,7 +4805,7 @@
     const input = document.getElementById('member-search');
     if (input) input.value = '';
     _memberFilters = {
-      program: 'all', status: 'all', payment: 'all', locker: 'all', sort: 'none',
+      program: 'all', status: 'all', payment: 'all', locker: 'all', cloth: 'all', sort: 'none',
       gender: 'all', dateBasis: 'none', dateStart: '', dateEnd: '',
       remainMax: 'all', attendGap: 'all', unpaidMin: '', ageBands: new Set(), staff: 'all'
     };
@@ -14974,10 +15022,18 @@
         p.lockerKey = lockerKey; p.lockerCatId = catId; p.lockerSlot = slot || null;
       });
 
+      // 엑셀 안에서 겹치는 줄 정리 (회원 가져오기와 같은 규칙) — 서로 덮어쓰지 않게 함
+      _pickImportLockers(parsed);
+      const countOf = cases => parsed.filter(p => cases.includes(p.lockerCase)).length;
+      autoCount = countOf(['free']);
+      exactCount = countOf(['exact']);
+      needCheckCount = countOf(Object.keys(IMPORT_LOCKER_REASON));
+      const sameCount = countOf(['sameLocker']);
+
       _lImport.parsedRows = parsed;
       _lImport.importErrors = errors;
 
-      const caseLabel = { free: '🔑자동배정', exact: '🔑이미일치', mismatch: '⚠️성별불일치', conflict: '⚠️다른회원사용중', ownsOther: '⚠️이미다른락커보유', unmatched: '⚠️종류매칭안됨', outOfRange: '⚠️번호가 설정범위밖', noMember: '❌회원없음' };
+      const caseLabel = { free: '🔑자동배정', exact: '🔑이미일치', mismatch: '⚠️성별불일치', conflict: '⚠️다른회원사용중', ownsOther: '⚠️이미다른락커보유', unmatched: '⚠️종류매칭안됨', outOfRange: '⚠️번호가 설정범위밖', noMember: '❌회원없음', fileConflict: '⚠️파일 안에서 겹침', multi: '⚠️한 회원 여러 개', sameLocker: '중복 줄' };
       const sampleRows = parsed.slice(0, 10).map(p =>
         `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:12px;">
           <span>${escapeHtml(p.memberName || p.name || p.phone)} (${p.phone.slice(-4)})</span>
@@ -15000,8 +15056,8 @@
             <div style="font-size:11px;color:var(--text-hint);">확인필요</div>
           </div>
           <div style="flex:1;min-width:80px;background:var(--card);border-radius:10px;padding:12px;text-align:center;">
-            <div style="font-size:18px;font-weight:800;color:var(--text-hint);">${noMemberCount + errors.length}</div>
-            <div style="font-size:11px;color:var(--text-hint);">제외(오류·회원없음)</div>
+            <div style="font-size:18px;font-weight:800;color:var(--text-hint);">${noMemberCount + errors.length + sameCount}</div>
+            <div style="font-size:11px;color:var(--text-hint);">제외(오류·회원없음·중복)</div>
           </div>
         </div>
         ${exactCount > 0 ? `
@@ -15033,9 +15089,9 @@
     const targets = allRows.filter(p => p.lockerCase === 'free' || (p.lockerCase === 'exact' && _lImport.exactAction === 'update'));
     if (!targets.length) { showToast('반영할 대상이 없어요.', 'error'); return; }
 
-    const reasonLabel = { unmatched: '락커종류 매칭안됨', mismatch: '성별 불일치', conflict: '다른 회원이 사용중', ownsOther: '이미 다른 락커 보유', outOfRange: '번호가 설정범위 밖', noMember: '앱에 없는 회원' };
+    const reasonLabel = { ...IMPORT_LOCKER_REASON, noMember: '앱에 없는 회원' };
     // 확인필요/이미일치 목록은 실행 대상 여부와 무관하게 전체 파싱결과 기준으로 기록 (나중에 다시 조회할 수 있도록)
-    const needCheckList = allRows.filter(p => p.lockerCase && p.lockerCase !== 'free' && p.lockerCase !== 'exact').map(p => ({
+    const needCheckList = allRows.filter(p => p.lockerCase && !['free', 'exact', 'sameLocker'].includes(p.lockerCase)).map(p => ({
       name: p.memberName || p.name || '', phone: p.phone, lockerType: p.lockerTypeRaw, lockerNo: p.lockerNo, reason: reasonLabel[p.lockerCase] || p.lockerCase
     }));
     const exactList = allRows.filter(p => p.lockerCase === 'exact').map(p => ({
