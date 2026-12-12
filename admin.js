@@ -4454,6 +4454,10 @@
               });
               Object.values(c.extras || {}).forEach(e => {
                 if (!_isItemEligible(e)) return;
+                if (!c.deleted && !e.deleted) {
+                  const extUnpaid = (e.price || 0) - ((e.cash||0) + (e.card||0) + (e.transfer||0));
+                  if (extUnpaid > 0) { hasUnpaid = true; unpaidAmount += extUnpaid; }
+                }
                 const sid = e.salesStaffId || c.salesStaffId;
                 if (sid) staffMap[sid] = e.salesStaffName || c.salesStaffName || sid;
               });
@@ -6869,10 +6873,19 @@
   }
   window._setFullPayment = _setFullPayment;
 
+  function _editOverpaid(prefix) {
+    const els = ['price', 'cash', 'card', 'transfer'].map(k => document.getElementById(prefix + '-' + k));
+    if (els.some(el => !el)) return false;
+    const n = v => parseInt(String(v || '0').replace(/[^0-9]/g, ''), 10) || 0;
+    const changed = els.some(el => n(el.value) !== n(el.defaultValue));
+    return changed && n(els[1].value) + n(els[2].value) + n(els[3].value) > n(els[0].value);
+  }
+
   async function _saveItemEdit() {
     const ctx = window._editCtx;
     if (!ctx) return;
     try {
+      if (_editOverpaid('ei')) { showToast('받은 금액이 이용요금보다 많아요.', 'error'); return; }
       const basePath = ctx.pkgIndex === null
         ? 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/programs/' + ctx.progKey
         : 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/packages/' + ctx.pkgIndex + '/items/' + ctx.progKey;
@@ -7014,6 +7027,7 @@
     const ctx = window._extraEditCtx;
     if (!ctx) return;
     try {
+      if (_editOverpaid('ee')) { showToast('받은 금액이 이용요금보다 많아요.', 'error'); return; }
       const basePath = 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/extras/' + ctx.extraKey;
       const num = id => parseInt((document.getElementById(id)?.value || '0').replace(/[^0-9]/g, '')) || 0;
       const newStart = document.getElementById('ee-start')?.value || '';
@@ -7160,6 +7174,13 @@
     });
   }
 
+  // 환불 창 경고 — 환불 금액은 이용요금 기준이라, 덜 받은 돈이 있으면 알려줌
+  function _refundUnpaidWarnHtml(dataList) {
+    const unpaid = dataList.reduce((s, d) => s + Math.max(0, (d.price || 0) - (d.cash||0) - (d.card||0) - (d.transfer||0)), 0);
+    if (!unpaid) return '';
+    return `<div style="background:#fef2f2;border:1px solid #ef4444;border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:12.5px;line-height:1.6;color:#b91c1c;font-weight:700;">⚠️ 미수금 ${unpaid.toLocaleString()}원이 있어요.<br>환불 금액이 실제 받은 돈보다 많지 않은지 확인해주세요.</div>`;
+  }
+
   function _renderRefundForm(phone, contractKey, item) {
     const progKey = item.progKey;
     const data = item.data;
@@ -7176,6 +7197,7 @@
 
     let body = `<div style="font-size:15px;font-weight:700;margin-bottom:4px;color:var(--text,#1a1a1a);">💰 환불 — ${REFUND_PROG_NAMES[progKey] || getProgLabel(progKey)}${item.pkgName ? ' (📦 '+item.pkgName+')' : ''}</div>
       <div style="font-size:12px;color:#888;margin-bottom:16px;">등록금액 ${price.toLocaleString()}원 · 등록일 ${startDate || '-'}</div>`;
+    body += _refundUnpaidWarnHtml([data]);
 
     if (isPeriod) {
       body += `
@@ -7350,6 +7372,7 @@
           <span>합계</span><span>${totalPrice.toLocaleString()}원</span>
         </div>
       </div>
+      ${_refundUnpaidWarnHtml(checkedItems.map(it => it.data))}
       <div style="font-size:12px;color:#888;margin-bottom:4px;">환불 처리일</div>
       <input id="mrf-date" type="date" value="${_todayISO()}"
         style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #e0e0e0;border-radius:8px;font-size:14px;margin-bottom:10px;font-family:'Noto Sans KR',sans-serif;">
@@ -10624,8 +10647,6 @@
       }
       window._esLockerKey = lockerKey;
       window._esLockerData = lockerData;
-      window._esLockerMethod = 'cash';
-      window._esClothMethod = 'cash';
       window._esLrnSelected = null;
 
       const catSnap = await db.ref('locker_settings/categories').once('value');
@@ -10672,22 +10693,7 @@
                   <input type="date" id="es-cloth-end-display" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;background:#f5f7fa;font-size:13px;color:#059669;font-weight:700;font-family:'Noto Sans KR',sans-serif;" />
                 </div>
               </div>
-              <div>
-                <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제금액</div>
-                <input id="es-cloth-price" type="text" inputmode="numeric" placeholder="30000" oninput="_formatMoneyInput(this)"
-                  style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:'Noto Sans KR',sans-serif;" />
-              </div>
-              <div>
-                <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제수단</div>
-                <div style="display:flex;gap:6px;">
-                  <button type="button" onclick="esSelectClothMethod('cash')" id="es-cloth-method-cash"
-                    style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:var(--blue);color:#fff;font-size:12.5px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">현금</button>
-                  <button type="button" onclick="esSelectClothMethod('card')" id="es-cloth-method-card"
-                    style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">카드</button>
-                  <button type="button" onclick="esSelectClothMethod('transfer')" id="es-cloth-method-transfer"
-                    style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">이체</button>
-                </div>
-              </div>
+              ${_esPayFieldsHtml('es-cloth')}
             </div>
           </div>
 
@@ -10739,22 +10745,7 @@
             <input type="date" id="es-lr-end-display" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;background:#f5f7fa;font-size:13px;color:#059669;font-weight:700;font-family:'Noto Sans KR',sans-serif;" />
           </div>
         </div>
-        <div>
-          <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제금액</div>
-          <input id="es-lr-price" type="text" inputmode="numeric" placeholder="30000" oninput="_formatMoneyInput(this)"
-            style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:'Noto Sans KR',sans-serif;" />
-        </div>
-        <div>
-          <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제수단</div>
-          <div style="display:flex;gap:6px;">
-            <button type="button" onclick="esSelectLockerMethod('cash')" id="es-lr-method-cash"
-              style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:var(--blue);color:#fff;font-size:12.5px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">현금</button>
-            <button type="button" onclick="esSelectLockerMethod('card')" id="es-lr-method-card"
-              style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">카드</button>
-            <button type="button" onclick="esSelectLockerMethod('transfer')" id="es-lr-method-transfer"
-              style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">이체</button>
-          </div>
-        </div>
+        ${_esPayFieldsHtml('es-lr')}
       </div>`;
   }
 
@@ -10795,22 +10786,7 @@
               <input type="date" id="es-lrn-end-display" style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;background:#f5f7fa;font-size:13px;color:#059669;font-weight:700;font-family:'Noto Sans KR',sans-serif;" />
             </div>
           </div>
-          <div>
-            <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제금액</div>
-            <input id="es-lrn-price" type="text" inputmode="numeric" placeholder="30000" oninput="_formatMoneyInput(this)"
-              style="width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:'Noto Sans KR',sans-serif;" />
-          </div>
-          <div>
-            <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">결제수단</div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" onclick="esSelectLockerMethod('cash')" id="es-lr-method-cash"
-                style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:var(--blue);color:#fff;font-size:12.5px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">현금</button>
-              <button type="button" onclick="esSelectLockerMethod('card')" id="es-lr-method-card"
-                style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">카드</button>
-              <button type="button" onclick="esSelectLockerMethod('transfer')" id="es-lr-method-transfer"
-                style="flex:1;padding:8px;border-radius:8px;border:1.5px solid var(--border);background:#f5f5f5;color:#666;font-size:12.5px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">이체</button>
-            </div>
-          </div>
+          ${_esPayFieldsHtml('es-lrn')}
         </div>
       </div>`;
   }
@@ -10900,27 +10876,60 @@
   }
   window.esCalcClothEndDate = esCalcClothEndDate;
 
-  function esSelectLockerMethod(method) {
-    window._esLockerMethod = method;
-    ['cash', 'card', 'transfer'].forEach(m => {
-      const btn = document.getElementById('es-lr-method-' + m);
-      if (!btn) return;
-      if (m === method) { btn.style.background = 'var(--blue)'; btn.style.color = '#fff'; btn.style.fontWeight = '700'; }
-      else { btn.style.background = '#f5f5f5'; btn.style.color = '#666'; btn.style.fontWeight = 'normal'; }
-    });
+  // 부가서비스 결제 칸 — 계약서 창과 같은 방식 (이용요금 따로, 받은 돈은 현금/카드/계좌에 나눠 입력)
+  function _esPayFieldsHtml(prefix) {
+    const inp = "width:100%;box-sizing:border-box;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:'Noto Sans KR',sans-serif;";
+    const row = (key, label) => `
+      <div style="display:flex;align-items:center;gap:6px;margin-top:6px;">
+        <span style="width:34px;font-size:12.5px;flex-shrink:0;">${label}</span>
+        <input id="${prefix}-${key}" type="text" inputmode="numeric" placeholder="0" oninput="_formatMoneyInput(this);esUpdateUnpaid('${prefix}')" style="${inp}flex:1;min-width:0;" />
+        <button type="button" onclick="esFullPay('${prefix}','${key}')" style="padding:8px 10px;border-radius:8px;border:1.5px solid var(--blue);background:var(--card);color:var(--blue);font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:'Noto Sans KR',sans-serif;">전액</button>
+      </div>`;
+    return `
+      <div>
+        <div style="font-size:12px;color:var(--text-hint);margin-bottom:4px;">이용요금 (서비스면 0 입력)</div>
+        <input id="${prefix}-price" type="text" inputmode="numeric" placeholder="30000" oninput="_formatMoneyInput(this);esUpdateUnpaid('${prefix}')" style="${inp}font-weight:700;" />
+        <div style="font-size:12px;color:var(--text-hint);margin-top:10px;">받은 금액</div>
+        ${row('cash', '현금')}${row('card', '카드')}${row('transfer', '계좌')}
+        <div id="${prefix}-unpaid" style="margin-top:8px;text-align:right;font-size:13px;font-weight:700;min-height:18px;"></div>
+      </div>`;
   }
-  window.esSelectLockerMethod = esSelectLockerMethod;
 
-  function esSelectClothMethod(method) {
-    window._esClothMethod = method;
-    ['cash', 'card', 'transfer'].forEach(m => {
-      const btn = document.getElementById('es-cloth-method-' + m);
-      if (!btn) return;
-      if (m === method) { btn.style.background = 'var(--blue)'; btn.style.color = '#fff'; btn.style.fontWeight = '700'; }
-      else { btn.style.background = '#f5f5f5'; btn.style.color = '#666'; btn.style.fontWeight = 'normal'; }
-    });
+  function _esReadPay(prefix) {
+    const raw = k => (document.getElementById(prefix + '-' + k)?.value || '').replace(/[^0-9]/g, '');
+    const num = k => parseInt(raw(k), 10) || 0;
+    const pay = { hasPrice: raw('price') !== '', price: num('price'), cash: num('cash'), card: num('card'), transfer: num('transfer') };
+    pay.unpaid = pay.price - pay.cash - pay.card - pay.transfer;
+    return pay;
   }
-  window.esSelectClothMethod = esSelectClothMethod;
+
+  function esUpdateUnpaid(prefix) {
+    const el = document.getElementById(prefix + '-unpaid');
+    if (!el) return;
+    const p = _esReadPay(prefix);
+    let text = '', color = '#ef4444';
+    if (p.unpaid < 0) text = '받은 금액이 이용요금보다 ' + (-p.unpaid).toLocaleString() + '원 많아요';
+    else if (!p.hasPrice) text = '';
+    else if (p.price === 0) { text = '무료 (서비스)'; color = 'var(--blue)'; }
+    else if (p.unpaid > 0) text = '미수금 ' + p.unpaid.toLocaleString() + '원';
+    else { text = '✓ 완납'; color = '#22c55e'; }
+    el.textContent = text;
+    el.style.color = color;
+  }
+  window.esUpdateUnpaid = esUpdateUnpaid;
+
+  function esFullPay(prefix, method) {
+    _setFullPayment(prefix, method);
+    esUpdateUnpaid(prefix);
+  }
+  window.esFullPay = esFullPay;
+
+  // 저장 전 확인 — 문제가 있으면 안내 문구를, 없으면 빈 문자열
+  function _esPayError(label, p) {
+    if (!p.hasPrice) return label + ' 이용요금을 입력해주세요. (서비스면 0)';
+    if (p.unpaid < 0) return label + ' 받은 금액이 이용요금보다 많아요.';
+    return '';
+  }
 
   async function saveExtraServices() {
     const phone = window._esPhone;
@@ -10940,9 +10949,7 @@
         const isReregister = !!window._esLockerData;
         const months = parseInt(document.getElementById(isReregister ? 'es-lr-months' : 'es-lrn-months')?.value) || 0;
         const startDate = document.getElementById(isReregister ? 'es-lr-start' : 'es-lrn-start')?.value || '';
-        const priceRaw = document.getElementById(isReregister ? 'es-lr-price' : 'es-lrn-price')?.value || '0';
-        const price = parseInt(priceRaw.replace(/[^0-9]/g, '')) || 0;
-        const method = window._esLockerMethod || 'cash';
+        const pay = _esReadPay(isReregister ? 'es-lr' : 'es-lrn');
         if (!startDate) { showToast('락카 시작일을 입력해주세요.', 'error'); return; }
         if (!months) { showToast('락카 개월수를 선택해주세요.', 'error'); return; }
         // 종료일은 자동계산되지만 화면에서 수동으로 고쳤을 수 있으므로, 계산값이 아니라 입력칸에 실제 보이는 값을 그대로 사용
@@ -10952,7 +10959,9 @@
           const d = new Date(startDate); d.setMonth(d.getMonth() + months); d.setDate(d.getDate() - 1);
           endDate = _isoDate(d);
         }
-        const cash = method === 'cash' ? price : 0, card = method === 'card' ? price : 0, transfer = method === 'transfer' ? price : 0;
+        const payError = _esPayError('락카', pay);
+        if (payError) { showToast(payError, 'error'); return; }
+        const { price, cash, card, transfer } = pay;
 
         let catId, lockerNo, lockerKey;
         if (isReregister) {
@@ -10980,11 +10989,10 @@
       if (useCloth) {
         const startDate = document.getElementById('es-cloth-start')?.value || _todayISO();
         const clothMonths = parseInt(document.getElementById('es-cloth-months')?.value) || 0;
-        const priceRaw = document.getElementById('es-cloth-price')?.value || '0';
-        const price = parseInt(priceRaw.replace(/[^0-9]/g, '')) || 0;
-        if (!price) { showToast('운동복 결제금액을 입력해주세요.', 'error'); return; }
-        const method = window._esClothMethod || 'cash';
-        const cash = method === 'cash' ? price : 0, card = method === 'card' ? price : 0, transfer = method === 'transfer' ? price : 0;
+        const pay = _esReadPay('es-cloth');
+        const payError = _esPayError('운동복', pay);
+        if (payError) { showToast(payError, 'error'); return; }
+        const { price, cash, card, transfer } = pay;
         // 종료일은 자동계산되지만 화면에서 수동으로 고쳤을 수 있으므로, 입력칸에 실제 보이는 값을 그대로 사용
         let clothEndDate = document.getElementById('es-cloth-end-display')?.value || '';
         if (!clothEndDate && clothMonths) {
