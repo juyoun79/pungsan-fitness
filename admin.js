@@ -452,7 +452,7 @@
   }
 
   function _shiftAdminTodayCalendarMonth(dir) {
-    adminTodayBaseDate.setMonth(adminTodayBaseDate.getMonth() + dir);
+    adminTodayBaseDate = _shiftMonths(adminTodayBaseDate, dir);
     _renderAdminTodayCalendarPicker();
   }
   window._shiftAdminTodayCalendarMonth = _shiftAdminTodayCalendarMonth;
@@ -2623,11 +2623,11 @@
 
   // 날짜를 단위만큼 앞/뒤로 이동시킨 새 Date 반환 (원본은 변경 안 함)
   function _revShiftDate(date, unit, delta) {
+    if (unit === 'month') return _shiftMonths(date, delta);
+    if (unit === 'year') return _shiftMonths(date, delta * 12);
     const d = new Date(date);
     if (unit === 'day') d.setDate(d.getDate() + delta);
     else if (unit === 'week') d.setDate(d.getDate() + delta * 7);
-    else if (unit === 'month') d.setMonth(d.getMonth() + delta);
-    else if (unit === 'year') d.setFullYear(d.getFullYear() + delta);
     return d;
   }
 
@@ -6045,6 +6045,15 @@
   function _parseDay(v) {
     const m = String(v).match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
     return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(v);
+  }
+
+  // 달력 화면에서 N개월 앞/뒤 날짜 — 그 달에 같은 날짜가 없으면 말일 (1/31에서 다음 달 → 2월 말일)
+  function _shiftMonths(date, n) {
+    const y = date.getFullYear(), m = date.getMonth() + n;
+    const lastDay = new Date(y, m + 1, 0).getDate();
+    const d = new Date(date);
+    d.setFullYear(y, m, Math.min(date.getDate(), lastDay));
+    return d;
   }
 
   // "N개월 이용"이 끝난 다음날 (여기서 하루를 빼면 종료일). 모든 개월 수 계산은 이 함수를 씀
