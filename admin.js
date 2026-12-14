@@ -5789,6 +5789,115 @@
     });
   }
 
+  // ── 재등록 계약서: "현재 이용권" 요약 + "이전 종료일 다음날부터" 버튼 ──
+  const CT_PREV_EXPIRED_SHOW_DAYS = 30; // 끝난 지 이 기간 안의 이용권까지 요약에 보여줌
+
+  function _ctClearPrevPass() {
+    window._ctPrevPass = null;
+    document.getElementById('ct-prev-pass')?.remove();
+    document.querySelectorAll('.ct-next-btn').forEach(b => b.remove());
+  }
+
+  function _ctPhoneValue() {
+    return (document.getElementById('ct-phone')?.value || '').trim().replace(/-/g, '');
+  }
+
+  async function _ctLoadPrevPass(phone, name) {
+    const [cSnap, pgSnap, lockSnap, trSnap, catSnap] = await Promise.all([
+      db.ref('contracts/' + phone).once('value'),
+      db.ref('pilates_group/' + phone).once('value'),
+      db.ref('lockers').once('value'),
+      db.ref('trainers').once('value'),
+      db.ref('locker_settings/categories').once('value'),
+      ensureCtProgramSettingsLoaded()
+    ]);
+    if (_ctPhoneValue() !== phone) return; // 불러오는 사이에 다른 회원으로 바뀐 경우
+
+    const ends = {}; // 항목별로 가장 늦은 종료일
+    const put = (key, data) => {
+      // 휴회로 늘어난 종료일이 있으면 그 날짜 기준
+      const end = _normalizeImportDate(_normDate((data.activeHold && data.activeHold.newEndDate) || data.endDate));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) return;
+      if (!ends[key] || end > ends[key].end) ends[key] = { end, hold: _isActivelyOnHold(data), no: data.lockerNo, catId: data.categoryId };
+    };
+    Object.values(cSnap.val() || {}).forEach(c => {
+      _flattenContractItems(c).forEach(it => { if (_isItemEligible(it.data)) put(it.progKey, it.data); });
+      const ex = c.extras || {};
+      if (ex.cloth && !ex.cloth.deleted && _isItemEligible(ex.cloth)) put('_cloth', ex.cloth);
+      // 번호를 아직 배정하지 않은 락카만 계약이력에서 가져옴 (배정된 락카는 아래 lockers/ 기준)
+      if (ex.locker && !ex.locker.deleted && !ex.locker.lockerKey && _isItemEligible(ex.locker)) put('_locker', ex.locker);
+    });
+    Object.values(lockSnap.val() || {}).forEach(d => {
+      if (d && d.phone === phone && d.status !== 'disabled') put('_locker', d);
+    });
+
+    const today = _todayISO();
+    const badge = (text, color, bg) => `<span style="padding:2px 8px;border-radius:8px;font-size:11.5px;font-weight:700;color:${color};background:${bg};white-space:nowrap;">${text}</span>`;
+    const row = (label, info, mark) => `<tr style="border-bottom:1px solid var(--border);"><td style="padding:6px 4px;font-weight:700;">${label}</td><td style="padding:6px 4px;">${info}</td><td style="padding:6px 4px;text-align:right;">${mark}</td></tr>`;
+    const rows = [];
+    Object.entries(ends).forEach(([key, it]) => {
+      const days = _daysUntil(it.end);
+      if (days < -CT_PREV_EXPIRED_SHOW_DAYS) return;
+      let label = REFUND_PROG_NAMES[key] || getProgLabel(key);
+      if (key === '_cloth') label = '운동복';
+      if (key === '_locker') {
+        const cat = it.catId && (catSnap.val() || {})[it.catId];
+        label = '락카' + (it.no ? ' ' + ((cat && cat.name) ? cat.name + ' ' : '') + it.no + '번' : ' (번호 미배정)');
+      }
+      const mark = days < 0 ? badge((-days) + '일 지남', '#ef4444', 'rgba(239,68,68,.12)')
+        : days <= _expiringThresholdDays ? badge(days === 0 ? '오늘까지' : 'D-' + days, '#d97706', 'rgba(245,158,11,.15)')
+        : badge('D-' + days, '#1a6fd4', 'rgba(26,111,212,.12)');
+      rows.push(row(label + (it.hold ? ' (휴회중)' : ''), '~' + it.end, mark));
+    });
+
+    let trainee = null;
+    trSnap.forEach(t => { const td = t.child('trainees/' + phone); if (td.exists()) trainee = td.val(); });
+    if (trainee && Number(trainee.remain) > 0) rows.push(row('개인수업', '잔여 ' + Number(trainee.remain) + '회', ''));
+    const pg = pgSnap.val();
+    if (pg && Number(pg.remain) > 0) rows.push(row('그룹수업', '잔여 ' + Number(pg.remain) + '회', ''));
+
+    window._ctPrevPass = { phone, ends };
+    document.getElementById('ct-prev-pass')?.remove();
+    const list = document.getElementById('ct-prog-card-list');
+    if (list && rows.length) {
+      const box = document.createElement('div');
+      box.id = 'ct-prev-pass';
+      box.style.cssText = 'border:2px solid var(--blue);border-radius:10px;padding:12px 14px;margin-bottom:12px;background:var(--card);';
+      box.innerHTML = `<div style="font-size:13px;font-weight:700;margin-bottom:6px;">📌 ${name || '회원'}님의 현재 이용권</div>
+        <table style="width:100%;border-collapse:collapse;font-size:12.5px;">${rows.join('')}</table>`;
+      list.parentElement.insertBefore(box, list);
+    }
+    _ctRefreshNextButtons();
+  }
+
+  // 시작일 칸마다 "이전 종료일 다음날부터" 버튼 달기 (아직 기간이 남은 항목만)
+  function _ctRefreshNextButtons() {
+    document.querySelectorAll('.ct-next-btn').forEach(b => b.remove());
+    const prev = window._ctPrevPass;
+    if (!prev) return;
+    if (_ctPhoneValue() !== prev.phone) { _ctClearPrevPass(); return; }
+    const today = _todayISO();
+    const add = (inputId, key, apply) => {
+      const input = document.getElementById(inputId);
+      const item = prev.ends[key];
+      if (!input || !item || item.end < today) return;
+      const d = _parseDay(item.end);
+      d.setDate(d.getDate() + 1);
+      const next = _isoDate(d);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ct-next-btn';
+      btn.textContent = '이전 종료일 다음날(' + next + ')부터';
+      btn.style.cssText = "margin-top:6px;width:100%;padding:7px 6px;border-radius:8px;border:1.5px solid var(--blue);background:var(--blue-light);color:var(--blue);font-size:12px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;";
+      btn.onclick = () => { input.value = next; apply(next); };
+      input.parentElement.appendChild(btn);
+    };
+    ctSelectedProgs.forEach(prog => add('ct-' + prog + '-start', prog, () => { calcCtEndDate(prog); updateCtSummary(prog); }));
+    ctPackages.forEach(pkg => Object.keys(pkg.items).forEach(prog =>
+      add('ct-pkg-' + pkg.id + '-' + prog + '-start', prog, v => updateCtPkgField(pkg.id, prog, 'startDate', v))));
+    ['locker', 'cloth'].forEach(type => add('ct-' + type + '-start', '_' + type, () => calcCtExtraEndDate(type)));
+  }
+
   // 회원상세에서 "새 계약서 추가" 클릭 시 — 이미 아는 정보이므로 1단계(기본정보)는 건너뛰고 바로 2단계(프로그램선택)로 이동
   async function addNewContractForMember(phone) {
     if (!phone) { showToast('회원 정보를 찾을 수 없어요.', 'error'); return; }
@@ -5820,6 +5929,7 @@
       }
       // 1단계는 건너뛰고 바로 2단계(프로그램 선택)로 이동
       try { ctGoStep(2); } catch(e) { console.error('ctGoStep 오류:', e); }
+      _ctLoadPrevPass(phone, rawName).catch(e => console.error('현재 이용권 불러오기 실패(무시):', e));
       showToast('✅ ' + (rawName || '회원') + '님 정보를 불러왔어요. 프로그램을 선택해주세요.', 'success');
     } catch(e) {
       showToast('정보를 불러오지 못했어요: ' + e.message, 'error');
@@ -5930,6 +6040,22 @@
     return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
   }
   function _todayISO() { return _isoDate(new Date()); }
+
+  // "YYYY-MM-DD"를 그 지역 날짜 0시로 읽음
+  function _parseDay(v) {
+    const m = String(v).match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(v);
+  }
+
+  // "N개월 이용"이 끝난 다음날 (여기서 하루를 빼면 종료일). 모든 개월 수 계산은 이 함수를 씀
+  // 보통은 N개월 뒤 같은 날짜. 그 달에 같은 날짜가 없으면 다음 달 1일 → 그 달 말일까지 이용 (민법 160조)
+  // 예: 1/31부터 1개월 → 2월 말일까지
+  function _addMonthsNext(start, months) {
+    const s = _parseDay(start);
+    const y = s.getFullYear(), m = s.getMonth() + months, day = s.getDate();
+    const lastDay = new Date(y, m + 1, 0).getDate();
+    return day > lastDay ? new Date(y, m + 1, 1) : new Date(y, m, day);
+  }
 
   // 오늘부터 특정 날짜(YYYY-MM-DD, 0패딩 여부 무관)까지 남은 일수 계산 — 지났으면 음수 반환
   function _daysUntil(dateStr) {
@@ -8701,8 +8827,7 @@
       const isNewPeriod = ctProgramIsPeriodBased(ctx.newProgKey);
       let endDate = '';
       if (isNewPeriod) {
-        const d = new Date(todayStr);
-        d.setMonth(d.getMonth() + (ctx.newMonths || 0));
+        const d = _addMonthsNext(todayStr, ctx.newMonths || 0);
         d.setDate(d.getDate() - 1);
         endDate = _isoDate(d);
       }
@@ -10849,7 +10974,7 @@
     const displayEl = document.getElementById('es-lr-end-display');
     if (!displayEl) return;
     if (!startVal || !months) { displayEl.value = ''; return; }
-    const d = new Date(startVal); d.setMonth(d.getMonth() + months); d.setDate(d.getDate() - 1);
+    const d = _addMonthsNext(startVal, months); d.setDate(d.getDate() - 1);
     displayEl.value = _isoDate(d);
   }
   window.esCalcLrEndDate = esCalcLrEndDate;
@@ -10860,7 +10985,7 @@
     const displayEl = document.getElementById('es-lrn-end-display');
     if (!displayEl) return;
     if (!startVal || !months) { displayEl.value = ''; return; }
-    const d = new Date(startVal); d.setMonth(d.getMonth() + months); d.setDate(d.getDate() - 1);
+    const d = _addMonthsNext(startVal, months); d.setDate(d.getDate() - 1);
     displayEl.value = _isoDate(d);
   }
   window.esCalcLrnEndDate = esCalcLrnEndDate;
@@ -10871,7 +10996,7 @@
     const displayEl = document.getElementById('es-cloth-end-display');
     if (!displayEl) return;
     if (!startVal || !months) { displayEl.value = ''; return; }
-    const d = new Date(startVal); d.setMonth(d.getMonth() + months); d.setDate(d.getDate() - 1);
+    const d = _addMonthsNext(startVal, months); d.setDate(d.getDate() - 1);
     displayEl.value = _isoDate(d);
   }
   window.esCalcClothEndDate = esCalcClothEndDate;
@@ -10956,7 +11081,7 @@
         const endDateEl = document.getElementById(isReregister ? 'es-lr-end-display' : 'es-lrn-end-display');
         let endDate = endDateEl?.value || '';
         if (!endDate) {
-          const d = new Date(startDate); d.setMonth(d.getMonth() + months); d.setDate(d.getDate() - 1);
+          const d = _addMonthsNext(startDate, months); d.setDate(d.getDate() - 1);
           endDate = _isoDate(d);
         }
         const payError = _esPayError('락카', pay);
@@ -10996,7 +11121,7 @@
         // 종료일은 자동계산되지만 화면에서 수동으로 고쳤을 수 있으므로, 입력칸에 실제 보이는 값을 그대로 사용
         let clothEndDate = document.getElementById('es-cloth-end-display')?.value || '';
         if (!clothEndDate && clothMonths) {
-          const cd = new Date(startDate); cd.setMonth(cd.getMonth() + clothMonths); cd.setDate(cd.getDate() - 1);
+          const cd = _addMonthsNext(startDate, clothMonths); cd.setDate(cd.getDate() - 1);
           clothEndDate = _isoDate(cd);
         }
         extras.cloth = { startDate, endDate: clothEndDate, months: clothMonths, price, cash, card, transfer };
@@ -11111,8 +11236,7 @@
     const displayEl = document.getElementById('lr-end-display');
     if (!displayEl) return;
     if (!startVal || !months) { displayEl.textContent = '-'; return; }
-    const d = new Date(startVal);
-    d.setMonth(d.getMonth() + months);
+    const d = _addMonthsNext(startVal, months);
     d.setDate(d.getDate() - 1);
     displayEl.textContent = _isoDate(d);
   }
@@ -11138,8 +11262,7 @@
     if (!startDate) { showToast('시작일을 입력해주세요.', 'error'); return; }
     if (!months) { showToast('개월수를 선택해주세요.', 'error'); return; }
 
-    const d = new Date(startDate);
-    d.setMonth(d.getMonth() + months);
+    const d = _addMonthsNext(startDate, months);
     d.setDate(d.getDate() - 1);
     const endDate = _isoDate(d);
 
@@ -11336,8 +11459,7 @@
     const displayEl = document.getElementById('lrn-end-display');
     if (!displayEl) return;
     if (!startVal || !months) { displayEl.textContent = '-'; return; }
-    const d = new Date(startVal);
-    d.setMonth(d.getMonth() + months);
+    const d = _addMonthsNext(startVal, months);
     d.setDate(d.getDate() - 1);
     displayEl.textContent = _isoDate(d);
   }
@@ -11367,8 +11489,7 @@
     if (!startDate) { showToast('시작일을 입력해주세요.', 'error'); return; }
     if (!months) { showToast('개월수를 선택해주세요.', 'error'); return; }
 
-    const d = new Date(startDate);
-    d.setMonth(d.getMonth() + months);
+    const d = _addMonthsNext(startDate, months);
     d.setDate(d.getDate() - 1);
     const endDate = _isoDate(d);
     const lockerKey = catId + '_' + no;
@@ -11492,9 +11613,8 @@
     const unit = document.getElementById('ld-period-unit')?.value || 'month';
     const endEl = document.getElementById('ld-end');
     if (!startVal || !num || !endEl) return;
-    const d = new Date(startVal + 'T00:00:00');
-    if (unit === 'month') d.setMonth(d.getMonth() + num);
-    else d.setDate(d.getDate() + num);
+    const d = unit === 'month' ? _addMonthsNext(startVal, num) : _parseDay(startVal);
+    if (unit !== 'month') d.setDate(d.getDate() + num);
     d.setDate(d.getDate() - 1); // 계약서 화면과 동일한 계산 관례: "N개월/일 이용"의 마지막 날은 시작일 하루 전날까지
     endEl.value = _isoDate(d);
   }
@@ -12548,8 +12668,7 @@
       const start  = pkg.items[prog].startDate;
       const months = pkg.items[prog].months;
       if (start && months) {
-        const d = new Date(start);
-        d.setMonth(d.getMonth() + months);
+        const d = _addMonthsNext(start, months);
         d.setDate(d.getDate()-1);
         pkg.items[prog].endDate = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
         const endEl = document.getElementById('ct-pkg-'+pkgId+'-'+prog+'-end-display');
@@ -12602,12 +12721,11 @@
     const it = pkg.items[prog];
     const start = it.startDate;
     if (!start) { showToast('시작일을 먼저 입력해주세요.', 'error'); return; }
-    const target = new Date(dateVal);
+    const target = _parseDay(dateVal);
     target.setDate(target.getDate() + 1);
     let months = 0;
     while (months < 240) {
-      const base = new Date(start);
-      base.setMonth(base.getMonth() + months + 1);
+      const base = _addMonthsNext(start, months + 1);
       if (base <= target) months++;
       else break;
     }
@@ -12784,6 +12902,7 @@
           </div>
         </div>`;
     }).join('');
+    _ctRefreshNextButtons();
   }
   window.renderCtPackages = renderCtPackages;
 
@@ -12854,6 +12973,7 @@
       body.style.display = '';
       if (!ctSelectedProgs.includes(prog)) ctSelectedProgs.push(prog);
       renderCtCardBody(prog, body);
+      _ctRefreshNextButtons();
     } else {
       card.classList.remove('selected');
       body.style.display = 'none';
@@ -13016,15 +13136,11 @@
     const start  = startEl.value;
     const months = parseInt(monthEl.value) || 0;
     if (!start || !months) { endEl.value = ''; return; }
-    const d = new Date(start);
-    d.setMonth(d.getMonth() + months);
-    // 서비스 추가 반영
+    // 서비스 추가 반영 — 개월은 합쳐서 한 번에 더해야 월말 날짜가 어긋나지 않음
     const extraNum  = parseInt(extraNumEl?.value) || 0;
     const extraUnit = extraUnitEl?.value || '개월';
-    if (extraNum > 0) {
-      if (extraUnit === '개월') d.setMonth(d.getMonth() + extraNum);
-      else if (extraUnit === '일') d.setDate(d.getDate() + extraNum);
-    }
+    const d = _addMonthsNext(start, months + (extraNum > 0 && extraUnit === '개월' ? extraNum : 0));
+    if (extraNum > 0 && extraUnit === '일') d.setDate(d.getDate() + extraNum);
     d.setDate(d.getDate() - 1);
     endEl.value = _isoDate(d); // ISO 형식(YYYY-MM-DD)으로 저장 — 한글 형식으로 저장하면 날짜 비교 오류 발생
   }
@@ -13060,17 +13176,15 @@
     const start = startEl?.value;
     const endVal = endEl?.value;
     if (!start || !endVal) return;
-    const target = new Date(endVal);
+    const target = _parseDay(endVal);
     target.setDate(target.getDate() + 1); // calcCtEndDate가 마지막에 -1일 하는 것의 역산 기준점
     let months = 0;
     while (months < 240) {
-      const base = new Date(start);
-      base.setMonth(base.getMonth() + months + 1);
+      const base = _addMonthsNext(start, months + 1);
       if (base <= target) months++;
       else break;
     }
-    const base = new Date(start);
-    base.setMonth(base.getMonth() + months);
+    const base = _addMonthsNext(start, months);
     const extraDays = Math.round((target - base) / 86400000);
     const monthEl = document.getElementById('ct-' + prog + '-months');
     const extraNumEl = document.getElementById('ct-' + prog + '-extra-num');
@@ -13282,6 +13396,7 @@
     if (type === 'locker' && check.checked) loadCtLockerCategories();
     updateCtExtraSummary(type);
     calcCtTotal();
+    _ctRefreshNextButtons();
   }
 
   // 계약서용 락카 카테고리 로드
@@ -13376,8 +13491,7 @@
     const startVal  = startEl.value;
     const months    = parseInt(monthsEl.value) || 0;
     if (!startVal || !months) { displayEl.textContent = '자동계산'; displayEl.style.color = 'var(--text-hint)'; return; }
-    const d = new Date(startVal);
-    d.setMonth(d.getMonth() + months);
+    const d = _addMonthsNext(startVal, months);
     d.setDate(d.getDate() - 1);
     const endStr = d.getFullYear() + '년 ' + (d.getMonth()+1) + '월 ' + d.getDate() + '일';
     displayEl.textContent = endStr;
@@ -16153,6 +16267,26 @@
     document.getElementById('ct-sign-placeholder').style.display = 'flex';
   }
 
+  // 다른 번호를 새로 받은 회원에게 예전 락카가 남아있으면 비울지 물어봄
+  async function _ctAskEmptyOldLockers(phone, newKey) {
+    const [lockSnap, catSnap] = await Promise.all([
+      db.ref('lockers').once('value'),
+      db.ref('locker_settings/categories').once('value')
+    ]);
+    const cats = catSnap.val() || {};
+    const old = Object.entries(lockSnap.val() || {}).filter(([k, d]) => k !== newKey && d && d.phone === phone && d.status !== 'disabled');
+    if (!old.length) return;
+    const names = old.map(([k, d]) => ((cats[d.categoryId] || {}).name || '락카') + ' ' + d.lockerNo + '번' + (d.endDate ? ' (~' + d.endDate + ')' : '')).join('\n');
+    showConfirm('이전 락카가 아직 이 회원으로 되어 있어요.\n\n' + names + '\n\n지금 비울까요?\n(아직 사용 중이면 취소)', async () => {
+      try {
+        for (const [k] of old) await db.ref('lockers/' + k).remove();
+        showToast('✅ 이전 락카를 비웠어요.', 'success');
+      } catch (e) {
+        showToast('락카를 비우지 못했어요: ' + e.message, 'error');
+      }
+    });
+  }
+
   // 계약서 최종 저장
   async function submitContract() {
     // 중복 저장 방지
@@ -16199,8 +16333,7 @@
     // 날짜 계산 함수
     const calcEndDate = (startDateStr, months) => {
       if (!startDateStr || !months) return '';
-      const d = new Date(startDateStr);
-      d.setMonth(d.getMonth() + months);
+      const d = _addMonthsNext(startDateStr, months);
       d.setDate(d.getDate() - 1);
       return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
     };
@@ -16332,16 +16465,21 @@
         const lockerNo    = extras.locker.lockerNo;
         const lockerCatId = extras.locker.lockerCatId;
         const lockerKey   = lockerCatId + '_' + lockerNo;
-        await db.ref('lockers/' + lockerKey).set({
+        const lockerEntry = {
           lockerNo, phone, name,
           startDate : extras.locker.startDate,
           endDate   : extras.locker.endDate,
           categoryId: lockerCatId,
           status    : 'active',
           linkedContract: { phone, contractKey }, // 계약이력 ↔ 락카탭 시작일/종료일 양방향 동기화용 연결고리
-        });
+        };
+        // 본인이 쓰던 자리를 다시 고른 경우엔 덮어쓰지 않고 바뀐 값만 저장 (자물쇠 번호 유지)
+        const oldOwner = (await db.ref('lockers/' + lockerKey + '/phone').once('value')).val();
+        if (oldOwner === phone) await db.ref('lockers/' + lockerKey).update(lockerEntry);
+        else await db.ref('lockers/' + lockerKey).set(lockerEntry);
         await db.ref('members/' + phone + '/lockerKey').set(lockerKey);
         _syncCachedMemberLocker(phone, lockerKey);
+        _ctAskEmptyOldLockers(phone, lockerKey).catch(e => console.error('이전 락카 확인 실패(무시):', e));
       }
 
       // 4. 완료 화면
@@ -16651,8 +16789,7 @@
         // 종료일: 저장된 endDate 우선, 없으면 startDate+months 계산
         let lockerEnd = e.endDate || '-';
         if (!e.endDate && e.startDate && e.months) {
-          const sd = new Date(e.startDate);
-          sd.setMonth(sd.getMonth() + e.months);
+          const sd = _addMonthsNext(e.startDate, e.months);
           sd.setDate(sd.getDate() - 1);
           lockerEnd = sd.getFullYear()+'-'+String(sd.getMonth()+1).padStart(2,'0')+'-'+String(sd.getDate()).padStart(2,'0');
         }
@@ -17089,6 +17226,7 @@ td { border:0.5px solid #aaa; padding:3px 5px; vertical-align:middle; line-heigh
   window.openContractPdf = openContractPdf;
 
   function resetContract() {
+    _ctClearPrevPass();
     ctStopMobileSignListener();
     window._ctMobileSignUrl = null;
     ctSelectedProgs = [];
