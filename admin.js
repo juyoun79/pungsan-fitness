@@ -3866,6 +3866,7 @@
       if (d.refund) return '환불';
       if (d.transferOut) return '양도(보냄)';
       if (d.progChangeOut) return '프로그램변경(보냄)';
+      if (d.upgradeOut) return '업그레이드(보냄)';
       if (_isActivelyOnHold(d)) return '휴회중';
       const end = d.endDate;
       if (!end) return '정상';
@@ -4432,7 +4433,7 @@
             contractsSnap.forEach(cSnap => {
               const c = cSnap.val();
               if (c.signDate) signDates.push(c.signDate);
-              if (c.signDate && c.type !== 'progChange' && c.type !== 'import' && !c.isProgChange &&
+              if (c.signDate && c.type !== 'progChange' && c.type !== 'import' && !c.isProgChange && !c.isUpgrade &&
                   _flattenContractItems(c).some(it => _isItemEligible(it.data))) {
                 progContracts.push({ date: c.signDate, isRe: c.type === 're' });
               }
@@ -6113,7 +6114,7 @@
 
   // 이미 환불됐거나 양도되어 나간 항목은 환불/양도 대상에서 제외
   function _isItemEligible(data) {
-    return !data.refund && !data.transferOut && !data.progChangeOut;
+    return !data.refund && !data.transferOut && !data.progChangeOut && !data.upgradeOut;
   }
 
   // 환불/양도로 나간 항목의 정보 — 회원 목록에서 "만료됨 (환불/양도)" 표시와 만료일(=처리일) 필터용. 환불·양도가 아니면 null
@@ -6191,9 +6192,582 @@
   }
 
   // 미수금/완납/환불완료 상태 표시 (환불이 처리된 항목은 환불완료로 표시)
+  // ── 변경/업그레이드 취소 공통 도우미 ──
+  // 계약 하나의 모든 항목(프로그램·패키지 안 프로그램·부가서비스)을 삭제된 것까지 포함해 펼침
+  function _rawContractItems(c) {
+    const list = [];
+    Object.entries((c && c.programs) || {}).forEach(([k, d]) => list.push({ kind: 'prog', progKey: k, data: d, pkgIndex: null, pkgName: null, rel: 'programs/' + k }));
+    const pk = (c && c.packages) || [];
+    (Array.isArray(pk) ? pk.map((p, i) => [i, p]) : Object.entries(pk)).forEach(([idx, pkg]) => {
+      Object.entries((pkg && pkg.items) || {}).forEach(([k, d]) => list.push({ kind: 'prog', progKey: k, data: d, pkgIndex: Number(idx), pkgName: (pkg && pkg.name) || null, rel: 'packages/' + idx + '/items/' + k }));
+    });
+    Object.entries((c && c.extras) || {}).forEach(([k, d]) => list.push({ kind: 'extra', progKey: 'extra:' + k, extKey: k, data: d, pkgIndex: null, pkgName: null, rel: 'extras/' + k }));
+    return list.filter(it => it.data && typeof it.data === 'object');
+  }
+  function _itemLabelPlain(it) {
+    if (it.kind === 'extra') return it.extKey === 'locker' ? '락카' : (it.extKey === 'cloth' ? '운동복' : it.extKey);
+    return REFUND_PROG_NAMES[it.progKey] || getProgLabel(it.progKey);
+  }
+
+  // 변경(progChangeOut)·업그레이드(upgradeOut) 취소 — 기존 항목을 되살리고, 그때 새로 생긴 계약은 함께 지움
+  async function _cancelChainedAction(type, phone, contractKey, progKey) {
+    try {
+      const snap = await db.ref('contracts/' + phone).once('value');
+      const all = snap.val() || {};
+      const cur = all[contractKey];
+      if (!cur) { showToast('계약 정보를 찾을 수 없어요.', 'error'); return; }
+      const curItem = _rawContractItems(cur).find(it => it.progKey === progKey && it.data[type]);
+      if (!curItem) { showToast('해당 항목을 찾을 수 없어요.', 'error'); return; }
+
+      // 1) 연결된 새 계약 찾기
+      let newKey = '';
+      if (type === 'upgradeOut') {
+        newKey = curItem.data.upgradeOut.toContractKey || '';
+      } else {
+        Object.entries(all).some(([ck, c]) => {
+          if (!c || ck === contractKey) return false;
+          return _rawContractItems(c).some(it => {
+            const pi = it.data.progChangeIn;
+            if (!pi) return false;
+            const hit = (pi.fromContractKey === contractKey && pi.fromProgKey === progKey) ||
+              (Array.isArray(pi.fromItems) && pi.fromItems.some(f => f && f.contractKey === contractKey && f.progKey === progKey));
+            if (hit) newKey = ck;
+            return hit;
+          });
+        });
+      }
+      const newC = newKey ? all[newKey] : null;
+
+      // 2) 함께 되살릴 기존 항목 모으기
+      const flagType = type;
+      const olds = [];
+      if (newKey) {
+        Object.entries(all).forEach(([ck, c]) => {
+          if (!c || ck === newKey) return;
+          _rawContractItems(c).forEach(it => {
+            const f = it.data[flagType];
+            if (!f) return;
+            let linked = false;
+            if (type === 'upgradeOut') linked = f.toContractKey === newKey;
+            else {
+              // 변경: 새 계약 항목의 progChangeIn이 가리키는 기존 항목들
+              linked = _rawContractItems(newC).some(n => {
+                const pi = n.data.progChangeIn; if (!pi) return false;
+                if (pi.fromContractKey === ck && pi.fromProgKey === it.progKey) return true;
+                return Array.isArray(pi.fromItems) && pi.fromItems.some(x => x && x.contractKey === ck && x.progKey === it.progKey);
+              });
+            }
+            if (linked) olds.push({ ck, it });
+          });
+        });
+      }
+      if (!olds.length) olds.push({ ck: contractKey, it: curItem }); // 연결 정보를 못 찾으면 눌린 항목만
+
+      // 3) 새 계약 쪽에서 이미 다른 처리가 있었는지 확인 — 있으면 막음
+      let paidBack = 0, noteMoney = '';
+      if (newC) {
+        const blockers = [];
+        _rawContractItems(newC).forEach(it => {
+          const d = it.data;
+          if (d.deleted) return;
+          const nm = _itemLabelPlain(it);
+          if (d.refund) blockers.push(nm + ' 환불');
+          if (d.transferOut) blockers.push(nm + ' 양도');
+          if (d.progChangeOut) blockers.push(nm + ' 프로그램 변경');
+          if (d.upgradeOut) blockers.push(nm + ' 업그레이드');
+          if (d.activeHold || (d.holdHistory && Object.keys(d.holdHistory).length)) blockers.push(nm + ' 휴회');
+          paidBack += (d.cash || 0) + (d.card || 0) + (d.transfer || 0);
+          if (d.progChangeIn && d.progChangeIn.diff < 0) noteMoney = '환불해 준 차액 ' + (d.progChangeIn.settleAmount || 0).toLocaleString() + '원은 앱이 되찾아주지 못해요. 직접 확인해주세요.';
+        });
+        if (blockers.length) {
+          showToast('새 계약에 이미 처리가 있어서 취소할 수 없어요: ' + blockers.join(', ') + ' — 그 처리부터 먼저 취소해주세요.', 'error');
+          return;
+        }
+        // 락카 번호가 바뀐 경우 복원이 어긋나므로 막음
+        if (type === 'upgradeOut') {
+          for (const n of _rawContractItems(newC)) {
+            if (n.kind !== 'extra' || n.extKey !== 'locker' || n.data.deleted) continue;
+            const o = olds.find(x => x.it.kind === 'extra' && x.it.extKey === 'locker');
+            if (o && (o.it.data.lockerKey || '') !== (n.data.lockerKey || '')) {
+              showToast('락카 번호가 바뀌어서 자동으로 취소할 수 없어요. 락카 탭에서 확인 후 직접 정리해주세요.', 'error');
+              return;
+            }
+          }
+        }
+      }
+
+      // 4) 확인창
+      const oldNames = olds.map(o => _itemLabelPlain(o.it)).join(', ');
+      let msg = '↩️ 취소하면 이렇게 돼요\n• 기존 이용권(' + oldNames + ')이 다시 이용 중으로 돌아와요';
+      if (newC) {
+        msg += '\n• 그때 새로 생긴 계약(' + (newC.signDate || '-') + ')이 삭제돼요\n• 매출통계에서도 새 계약 금액이 빠져요';
+        if (paidBack > 0) msg += '\n\n💰 새 계약으로 받은 ' + paidBack.toLocaleString() + '원은 앱이 돌려주지 못해요. 직접 돌려주세요.';
+        if (noteMoney) msg += '\n\n💰 ' + noteMoney;
+      } else {
+        msg += '\n\n⚠️ 연결된 새 계약을 찾지 못했어요. 기존 항목만 되돌리고, 새 계약은 계약이력에서 직접 삭제해주세요.';
+      }
+      msg += '\n\n정말 취소할까요?';
+
+      showConfirm(msg, async () => {
+        try {
+          const updates = {};
+          olds.forEach(o => { updates['contracts/' + phone + '/' + o.ck + '/' + o.it.rel + '/' + flagType] = null; });
+          if (newC) {
+            const wholeContract = !!(newC.isUpgrade || newC.isProgChange || newC.type === 'progChange');
+            if (wholeContract) updates['contracts/' + phone + '/' + newKey] = null;
+            else _rawContractItems(newC).forEach(n => { updates['contracts/' + phone + '/' + newKey + '/' + n.rel] = null; });
+            // 업그레이드로 늘렸던 락카 기간을 원래대로
+            if (type === 'upgradeOut') {
+              for (const n of _rawContractItems(newC)) {
+                if (n.kind !== 'extra' || n.extKey !== 'locker' || !n.data.lockerKey) continue;
+                const o = olds.find(x => x.it.kind === 'extra' && x.it.extKey === 'locker');
+                if (!o) continue;
+                const lk = n.data.lockerKey;
+                const ls = await db.ref('lockers/' + lk).once('value');
+                const lv = ls.val();
+                if (lv && lv.phone === phone) {
+                  updates['lockers/' + lk + '/startDate'] = o.it.data.startDate || '';
+                  updates['lockers/' + lk + '/endDate'] = o.it.data.endDate || '';
+                  updates['lockers/' + lk + '/linkedContract'] = { phone, contractKey: o.ck };
+                  if (lockerData[lk]) { lockerData[lk].startDate = o.it.data.startDate || ''; lockerData[lk].endDate = o.it.data.endDate || ''; }
+                }
+              }
+            }
+          }
+          await db.ref().update(updates);
+          _invalidateRevenueCache();
+          showToast('✅ 취소됐어요. 원래 상태로 돌아갔어요.', 'success');
+          _renderMdContracts(phone);
+          try { _renderMdClassStatus(phone, cachedMembers[phone]); } catch (e2) { console.error('회원권현황 갱신 오류(무시):', e2); }
+          try { renderLockerStatus(); } catch (e3) { /* 락카 탭이 아직 안 열렸으면 무시 */ }
+        } catch (e) {
+          showToast('취소 처리 실패: ' + e.message, 'error');
+        }
+      });
+    } catch (e) {
+      showToast('취소 준비 중 오류: ' + e.message, 'error');
+    }
+  }
+
+  // ══════════════ 상품 업그레이드 (기간 유지) ══════════════
+  // 이미 낸 금액을 전부 인정하고, 시작일은 그대로 둔 채 더 긴 기간/더 많은 상품으로 키울 때 사용.
+  // 새 계약에는 "이번에 새로 받는 돈(차액)"만 기록해서 매출이 중복되지 않게 함.
+  // 기존 항목에는 upgradeOut 표시 → _isItemEligible 에서 제외되어 이용권으로 세지 않음.
+  const UP_FONT = "font-family:'Noto Sans KR',sans-serif;";
+  const UP_INPUT = 'width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid #e0e0e0;border-radius:8px;font-size:12.5px;' + UP_FONT;
+
+  function _upEnd(start, months, holdDays) {
+    if (!start || !(months > 0)) return '';
+    const d = _addMonthsNext(start, months);
+    d.setDate(d.getDate() - 1 + (holdDays || 0));
+    return _isoDate(d);
+  }
+  function _upMoney(el) { return parseInt(String(el.value || '0').replace(/[^0-9]/g, ''), 10) || 0; }
+  function _upProgOptions() {
+    return getAllEnabledProgKeys().filter(k => ctProgramIsPeriodBased(k) && !ctProgramTrainerRequired(k));
+  }
+  function _upShell(inner) {
+    document.getElementById('app-upgrade-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'app-upgrade-modal';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding:20px;overflow-y:auto;';
+    modal.innerHTML = `<div style="background:var(--bg,#fff);border-radius:16px;padding:22px;width:100%;max-width:340px;box-sizing:border-box;margin:auto;${UP_FONT}">${inner}</div>`;
+    document.body.appendChild(modal);
+  }
+  const _upBtn = (label, onclick, primary, id) => `<button ${id ? 'id="' + id + '"' : ''} onclick="${onclick}" style="flex:1;padding:12px;${primary ? 'background:#3b82f6;border:none;color:white;' : 'background:none;border:1px solid #e0e0e0;color:#888;'}border-radius:10px;font-size:14px;font-weight:700;cursor:pointer;${UP_FONT}">${label}</button>`;
+
+  async function startUpgrade(phone, contractKey) {
+    try {
+      await ensureCtProgramSettingsLoaded();
+      const snap = await db.ref('contracts/' + phone).once('value');
+      const all = snap.val() || {};
+      if (!all[contractKey]) { showToast('계약 정보를 찾을 수 없어요.', 'error'); return; }
+      const today = _todayISO();
+      const olds = [];
+      const hidden = [];
+      Object.entries(all).forEach(([ck, c]) => {
+        if (!c || typeof c !== 'object') return;
+        _rawContractItems(c).forEach(it => {
+          const d = it.data;
+          if (d.deleted || !_isItemEligible(d)) return;
+          const fromClicked = ck === contractKey;
+          const effEnd = (_isActivelyOnHold(d) && d.activeHold.newEndDate) ? d.activeHold.newEndDate : d.endDate;
+          const end = _normalizeImportDate(_normDate(effEnd));
+          const start = _normalizeImportDate(_normDate(d.startDate));
+          const price = d.price || 0;
+          const paid = (d.cash || 0) + (d.card || 0) + (d.transfer || 0);
+          let reason = '';
+          if (it.kind === 'prog' && !ctProgramIsPeriodBased(it.progKey)) reason = '횟수제는 "프로그램 변경"을 써주세요';
+          else if (it.kind === 'prog' && ctProgramTrainerRequired(it.progKey)) reason = '담당강사 프로그램은 새 계약서로 등록해주세요';
+          else if (it.kind === 'extra' && it.extKey !== 'locker' && it.extKey !== 'cloth') reason = '지원하지 않는 항목이에요';
+          else if (d.isMigrated) reason = '이관 데이터는 업그레이드할 수 없어요';
+          else if (_isActivelyOnHold(d)) reason = '휴회 중이에요 (휴회를 먼저 끝내주세요)';
+          else if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) reason = '시작일/종료일이 없어요';
+          else if (end < today) reason = '이미 끝난 이용권이에요';
+          else if (price - paid > 0) reason = '미수금 ' + (price - paid).toLocaleString() + '원을 먼저 결제처리해주세요';
+          if (reason && !fromClicked) return; // 다른 계약의 불가 항목은 숨김
+          const holdDays = Object.values(d.holdHistory || {}).reduce((s, h) => s + (Number(h && h.actualDays) || 0), 0);
+          olds.push({
+            id: olds.length, contractKey: ck, signDate: c.signDate || '', kind: it.kind, progKey: it.progKey, extKey: it.extKey || '',
+            rel: it.rel, pkgName: it.pkgName, data: d, price, paid, start, end, months: d.months || 0, holdDays,
+            reason, label: _itemLabelPlain(it) + (it.kind === 'extra' && it.extKey === 'locker' && d.lockerNo ? ' ' + d.lockerNo + '번' : '') + (it.pkgName ? ' (📦 ' + it.pkgName + ')' : '')
+          });
+        });
+      });
+      const usable = olds.filter(o => !o.reason);
+      if (!usable.length) {
+        const why = olds.length ? olds[0].reason : '기간이 남은 이용권이 없어요';
+        showToast('업그레이드할 수 있는 이용권이 없어요. (' + why + ')', 'error');
+        return;
+      }
+      const info = all[contractKey];
+      window._upCtx = {
+        phone, contractKey, olds, rows: [], rowsSig: '', rowSeq: 0,
+        selected: new Set(usable.filter(o => o.contractKey === contractKey).map(o => o.id)),
+        info: { name: info.name || '', birth: info.birth || '', gender: info.gender || '', address: info.address || '', type: info.type, salesStaffId: info.salesStaffId || '', salesStaffName: info.salesStaffName || '' }
+      };
+      if (!window._upCtx.selected.size) window._upCtx.selected.add(usable[0].id);
+      _renderUpgradeStep1();
+    } catch (e) {
+      showToast('업그레이드 준비 중 오류: ' + e.message, 'error');
+    }
+  }
+
+  function _upSelectedOlds() {
+    const ctx = window._upCtx;
+    return ctx.olds.filter(o => ctx.selected.has(o.id));
+  }
+
+  function _renderUpgradeStep1() {
+    const ctx = window._upCtx;
+    const rows = ctx.olds.map(o => {
+      const on = ctx.selected.has(o.id);
+      const dis = !!o.reason;
+      return `<label style="display:flex;align-items:center;gap:8px;padding:11px;margin-bottom:8px;background:${dis ? '#f3f4f6' : '#f7f7f7'};border:1px solid ${on ? '#3b82f6' : '#e0e0e0'};border-radius:10px;font-size:13px;opacity:${dis ? 0.6 : 1};cursor:${dis ? 'default' : 'pointer'};">
+        <input type="checkbox" ${on ? 'checked' : ''} ${dis ? 'disabled' : ''} onchange="_upToggleOld(${o.id},this.checked)" style="width:18px;height:18px;flex-shrink:0;">
+        <span style="flex:1;line-height:1.5;"><b>${o.label}</b><br><span style="font-size:11px;color:#888;">${dis ? o.reason : (o.start + ' ~ ' + o.end + (o.months ? ' · ' + o.months + '개월' : '') + ' · ' + (o.signDate || '') + ' 계약')}</span></span>
+        <span style="font-weight:700;">${dis ? '' : o.price.toLocaleString() + '원'}</span></label>`;
+    }).join('');
+    _upShell(`<div style="font-size:15px;font-weight:700;margin-bottom:4px;color:var(--text,#1a1a1a);">⬆️ 상품 업그레이드 — 1/3 기존 이용권</div>
+      <div style="font-size:12px;color:#888;margin-bottom:14px;line-height:1.5;">이미 낸 금액을 전부 인정하고, 시작일은 그대로 유지해요</div>
+      ${rows}
+      <div id="up1-sum" style="background:#e8f1fd;border-radius:8px;padding:10px 12px;margin-top:4px;font-size:13px;line-height:1.7;"></div>
+      <div style="display:flex;gap:10px;margin-top:16px;">${_upBtn('취소', "document.getElementById('app-upgrade-modal').remove()")}${_upBtn('다음', '_upStep1Next()', true)}</div>`);
+    _upSum1();
+  }
+  function _upSum1() {
+    const sel = _upSelectedOlds();
+    const el = document.getElementById('up1-sum');
+    if (!el) return;
+    const credit = sel.reduce((s, o) => s + o.price, 0);
+    const base = sel.map(o => o.start).sort()[0] || '-';
+    el.innerHTML = '<div>기존 시작일 <b>' + base + '</b> 유지</div><div>인정 금액 합계 <b style="color:#1a6fd4;">' + credit.toLocaleString() + '원</b></div>';
+  }
+  function _upToggleOld(id, on) {
+    const ctx = window._upCtx;
+    if (on) ctx.selected.add(id); else ctx.selected.delete(id);
+    _upSum1();
+    _renderUpgradeStep1Border(id, on);
+  }
+  function _renderUpgradeStep1Border(id, on) {
+    // 선택 테두리만 즉시 갱신 (화면 전체를 다시 그리지 않음)
+    const boxes = document.querySelectorAll('#app-upgrade-modal label');
+    const idx = window._upCtx.olds.findIndex(o => o.id === id);
+    if (boxes[idx]) boxes[idx].style.borderColor = on ? '#3b82f6' : '#e0e0e0';
+  }
+
+  function _upStep1Next() {
+    const ctx = window._upCtx;
+    const sel = _upSelectedOlds();
+    if (!sel.length) { showToast('업그레이드할 이용권을 하나 이상 선택해주세요.', 'error'); return; }
+    const sig = sel.map(o => o.id).join(',');
+    if (ctx.rowsSig !== sig) {
+      ctx.rowsSig = sig;
+      ctx.baseStart = sel.map(o => o.start).sort()[0];
+      ctx.rows = sel.map(o => ({
+        key: 'r' + (++ctx.rowSeq), oldId: o.id, kind: o.kind, progKey: o.kind === 'prog' ? o.progKey : '', extKey: o.extKey,
+        start: o.start, months: 0, end: '', endManual: false, price: 0, priceSet: false,
+        credit: o.price, holdDays: o.holdDays, oldEnd: o.end, label: o.label
+      }));
+    }
+    _renderUpgradeStep2();
+  }
+
+  function _renderUpgradeStep2() {
+    const ctx = window._upCtx;
+    const opts = _upProgOptions();
+    const card = r => {
+      const progSel = r.kind === 'prog'
+        ? `<select onchange="_upRowEdit('${r.key}','prog',this)" style="${UP_INPUT}width:auto;font-weight:700;">${(opts.includes(r.progKey) ? opts : opts.concat([r.progKey])).map(k => `<option value="${k}" ${k === r.progKey ? 'selected' : ''}>${REFUND_PROG_NAMES[k] || getProgLabel(k)}</option>`).join('')}</select>`
+        : `<b style="font-size:13px;">${r.extKey === 'locker' ? '🔑 ' : '👕 '}${r.label}</b>`;
+      const tag = r.oldId !== null ? '<span style="font-size:11px;color:#888;">' + r.label + '에서</span>' : '<span style="font-size:11px;color:#888;">새로 추가</span>';
+      const rm = r.oldId === null ? `<button onclick="_upRemoveRow('${r.key}')" style="margin-left:6px;border:none;background:none;color:#ef4444;font-size:15px;cursor:pointer;">✕</button>` : '';
+      return `<div style="border:1px solid #e0e0e0;border-radius:10px;padding:10px;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><span>${progSel}</span><span>${tag}${rm}</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
+          <div><div style="font-size:10.5px;color:#888;margin-bottom:2px;">시작일</div><input type="date" id="up2-${r.key}-start" value="${r.start || ''}" oninput="_upRowEdit('${r.key}','start',this)" style="${UP_INPUT}"></div>
+          <div><div style="font-size:10.5px;color:#888;margin-bottom:2px;">종료일 (자동·수정가능)</div><input type="date" id="up2-${r.key}-end" value="${r.end || ''}" onchange="_upRowEdit('${r.key}','end',this)" style="${UP_INPUT}background:#f0fdf4;color:#059669;"></div>
+          <div><div style="font-size:10.5px;color:#888;margin-bottom:2px;">기간(개월)</div><input type="number" min="1" max="60" id="up2-${r.key}-months" value="${r.months || ''}" placeholder="개월" onwheel="this.blur()" oninput="_upRowEdit('${r.key}','months',this)" style="${UP_INPUT}"></div>
+          <div><div style="font-size:10.5px;color:#888;margin-bottom:2px;">새 상품 금액</div><input type="text" inputmode="numeric" id="up2-${r.key}-price" value="${r.priceSet ? r.price.toLocaleString() : ''}" placeholder="서비스면 0" oninput="_upRowEdit('${r.key}','price',this)" style="${UP_INPUT}font-weight:700;"></div></div>
+        <div id="up2-${r.key}-note" style="font-size:11.5px;color:#555;background:#f7f7f7;border-radius:6px;padding:6px 8px;line-height:1.6;"></div></div>`;
+    };
+    _upShell(`<div style="font-size:15px;font-weight:700;margin-bottom:4px;color:var(--text,#1a1a1a);">⬆️ 상품 업그레이드 — 2/3 새 상품</div>
+      <div style="font-size:12px;color:#888;margin-bottom:14px;line-height:1.5;">시작일은 기존 기준이에요 (새로 추가하는 상품은 바꿀 수 있어요)</div>
+      ${ctx.rows.map(card).join('')}
+      <button onclick="_upAddRow()" style="width:100%;padding:8px;border:1.5px dashed #3b82f6;background:#fff;color:#3b82f6;border-radius:8px;font-size:12.5px;font-weight:700;margin-bottom:10px;cursor:pointer;${UP_FONT}">＋ 프로그램 추가</button>
+      <div id="up2-total" style="background:#f7f7f7;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.9;"></div>
+      <div style="display:flex;gap:10px;margin-top:16px;">${_upBtn('이전', '_renderUpgradeStep1()')}${_upBtn('다음', '_upStep2Next()', true)}</div>`);
+    _upRecalc();
+  }
+
+  function _upAddRow() {
+    const ctx = window._upCtx;
+    const used = new Set(ctx.rows.filter(r => r.kind === 'prog').map(r => r.progKey));
+    const free = _upProgOptions().filter(k => !used.has(k));
+    if (!free.length) { showToast('추가할 수 있는 프로그램이 없어요.', 'error'); return; }
+    ctx.rows.push({ key: 'r' + (++ctx.rowSeq), oldId: null, kind: 'prog', progKey: free.includes('GX') ? 'GX' : free[0], extKey: '', start: ctx.baseStart, months: 0, end: '', endManual: false, price: 0, priceSet: false, credit: 0, holdDays: 0, oldEnd: '', label: '' });
+    _renderUpgradeStep2();
+  }
+  function _upRemoveRow(key) {
+    const ctx = window._upCtx;
+    ctx.rows = ctx.rows.filter(r => r.key !== key);
+    _renderUpgradeStep2();
+  }
+  function _upRowEdit(key, field, el) {
+    const r = window._upCtx.rows.find(x => x.key === key);
+    if (!r) return;
+    if (field === 'price') { _formatMoneyInput(el); r.price = _upMoney(el); r.priceSet = el.value !== ''; }
+    else if (field === 'months') r.months = parseInt(el.value, 10) || 0;
+    else if (field === 'start') r.start = el.value;
+    else if (field === 'end') { r.end = el.value; r.endManual = true; }
+    else if (field === 'prog') r.progKey = el.value;
+    _upRecalc();
+  }
+  function _upRowNet(r) { return (r.price || 0) - (r.credit || 0); }
+  function _upRecalc() {
+    const ctx = window._upCtx;
+    if (!ctx) return;
+    let totNew = 0, totCredit = 0;
+    ctx.rows.forEach(r => {
+      if (!r.endManual) {
+        r.end = _upEnd(r.start, r.months, r.holdDays);
+        const endEl = document.getElementById('up2-' + r.key + '-end');
+        if (endEl) endEl.value = r.end;
+      }
+      const net = _upRowNet(r);
+      totNew += r.price || 0; totCredit += r.credit || 0;
+      const note = document.getElementById('up2-' + r.key + '-note');
+      if (note) {
+        const bad = r.priceSet && net < 0;
+        note.innerHTML = (r.credit > 0 ? (r.price || 0).toLocaleString() + ' − 기존 ' + r.credit.toLocaleString() : '기존 인정금액 없음')
+          + (r.holdDays ? '<br>휴회 ' + r.holdDays + '일이 종료일에 포함돼요' : '')
+          + '<br>' + (bad ? '<b style="color:#ef4444;">새 금액이 기존 인정금액보다 작아요</b>' : '<b style="color:#1a6fd4;">이번에 받을 금액 ' + Math.max(0, net).toLocaleString() + '원</b>');
+      }
+    });
+    const tot = document.getElementById('up2-total');
+    if (tot) tot.innerHTML = `<div style="display:flex;justify-content:space-between;"><span>새 상품 합계</span><b>${totNew.toLocaleString()}원</b></div><div style="display:flex;justify-content:space-between;"><span>기존 인정</span><b>− ${totCredit.toLocaleString()}원</b></div><div style="display:flex;justify-content:space-between;color:#d97706;border-top:1px solid #e0e0e0;margin-top:4px;padding-top:4px;"><span>받을 금액</span><b>${(totNew - totCredit).toLocaleString()}원</b></div>`;
+  }
+
+  function _upValidateRows() {
+    const ctx = window._upCtx;
+    const today = _todayISO();
+    const seen = {};
+    if (!ctx.rows.length) return '새 상품이 없어요.';
+    for (const r of ctx.rows) {
+      const nm = r.kind === 'extra' ? (r.extKey === 'locker' ? '락카' : '운동복') : (REFUND_PROG_NAMES[r.progKey] || getProgLabel(r.progKey));
+      const dk = r.kind === 'extra' ? 'extra:' + r.extKey : r.progKey;
+      if (seen[dk]) return nm + ' 항목이 두 번 들어 있어요. 하나만 남겨주세요.';
+      seen[dk] = 1;
+      if (!r.start) return nm + ' 시작일을 입력해주세요.';
+      if (!(r.months > 0)) return nm + ' 기간(개월)을 입력해주세요.';
+      if (!r.priceSet) return nm + ' 새 상품 금액을 입력해주세요. (서비스면 0)';
+      if (r.price < r.credit) return nm + ': 새 금액이 기존 인정금액(' + r.credit.toLocaleString() + '원)보다 작아요. 이 경우는 환불이나 프로그램 변경을 써주세요.';
+      if (!r.end || r.end < r.start) return nm + ' 종료일을 확인해주세요.';
+      if (r.end < today) return nm + ' 새 종료일이 오늘보다 빨라요. 시작일이나 기간을 확인해주세요.';
+    }
+    return '';
+  }
+
+  function _upStep2Next() {
+    const err = _upValidateRows();
+    if (err) { showToast(err, 'error'); return; }
+    _renderUpgradeStep3();
+  }
+
+  function _renderUpgradeStep3() {
+    const ctx = window._upCtx;
+    const net = ctx.rows.reduce((s, r) => s + _upRowNet(r), 0);
+    ctx.net = net;
+    const totNew = ctx.rows.reduce((s, r) => s + r.price, 0);
+    const credit = ctx.rows.reduce((s, r) => s + r.credit, 0);
+    const warns = [];
+    ctx.rows.filter(r => r.oldEnd && r.end < r.oldEnd).forEach(r => {
+      const nm = r.kind === 'extra' ? (r.extKey === 'locker' ? '락카' : '운동복') : (REFUND_PROG_NAMES[r.progKey] || getProgLabel(r.progKey));
+      warns.push(nm + ' 종료일이 ' + r.oldEnd + ' → ' + r.end + '로 빨라져요');
+    });
+    ctx.rows.filter(r => r.kind === 'prog').forEach(r => {
+      if (ctx.olds.some(o => !ctx.selected.has(o.id) && !o.reason && o.kind === 'prog' && o.progKey === r.progKey)) {
+        warns.push((REFUND_PROG_NAMES[r.progKey] || getProgLabel(r.progKey)) + ' 이용권이 이미 따로 있어요 (기간이 겹쳐요)');
+      }
+    });
+    const pr = (key, label) => `<div style="display:flex;align-items:center;gap:6px;margin-top:6px;"><span style="width:34px;font-size:12.5px;">${label}</span>
+      <input id="up3-${key}" type="text" inputmode="numeric" placeholder="0" oninput="_formatMoneyInput(this);_upPayUpdate()" style="${UP_INPUT}flex:1;min-width:0;padding:9px 10px;font-size:13.5px;">
+      <button type="button" onclick="_upFullPay('${key}')" style="padding:8px 10px;border-radius:8px;border:1.5px solid #3b82f6;background:#fff;color:#3b82f6;font-size:12px;font-weight:700;cursor:pointer;${UP_FONT}">전액</button></div>`;
+    const lines = ctx.rows.map(r => '• ' + (r.kind === 'extra' ? (r.extKey === 'locker' ? '락카' : '운동복') : (REFUND_PROG_NAMES[r.progKey] || getProgLabel(r.progKey))) + ' ' + r.months + '개월 · ' + r.start + ' ~ ' + r.end + ' · ' + r.price.toLocaleString() + '원').join('<br>');
+    _upShell(`<div style="font-size:15px;font-weight:700;margin-bottom:4px;color:var(--text,#1a1a1a);">⬆️ 상품 업그레이드 — 3/3 결제와 확인</div>
+      <div style="font-size:12px;color:#888;margin-bottom:14px;">받을 금액 <b>${net.toLocaleString()}원</b></div>
+      ${net > 0 ? `<div style="font-size:12px;color:#888;">받은 금액 (현금·카드·계좌 나눠 입력 가능)</div>${pr('cash', '현금')}${pr('card', '카드')}${pr('transfer', '계좌')}
+      <div id="up3-unpaid" style="text-align:right;font-size:13px;font-weight:700;margin:8px 0 12px;min-height:18px;"></div>` : '<div style="font-size:12.5px;color:#888;margin-bottom:12px;">받을 금액이 없어요.</div>'}
+      <div style="font-size:12px;color:#888;margin-bottom:4px;">담당자 (매출 귀속용)</div>
+      <select id="up3-staff" style="${UP_INPUT}padding:9px 10px;font-size:13.5px;margin-bottom:12px;"><option value="">선택 안 함 (미정)</option></select>
+      <div style="background:#f7f7f7;border-radius:8px;padding:12px;font-size:12.5px;line-height:1.8;">
+        <div><b>기존</b> ${_upSelectedOlds().map(o => o.label).join(' + ')} (${credit.toLocaleString()}원) → <span style="color:#f59e0b;font-weight:700;">업그레이드됨</span></div>
+        <div><b>새 상품</b> (${totNew.toLocaleString()}원)<br>${lines}</div>
+        <div style="color:#3b82f6;font-weight:700;margin-top:4px;">오늘 새로 받는 돈 ${net.toLocaleString()}원</div>
+        ${warns.length ? '<div style="color:#d97706;margin-top:4px;">⚠️ ' + warns.join('<br>⚠️ ') + '</div>' : ''}
+      </div>
+      <div style="display:flex;gap:10px;margin-top:16px;">${_upBtn('이전', '_renderUpgradeStep2()')}${_upBtn('업그레이드 확정', '_confirmUpgrade()', true, 'up3-confirm-btn')}</div>`);
+    _upPayUpdate();
+    const sel = document.getElementById('up3-staff');
+    const defId = ctx.info.salesStaffId;
+    _fetchTrainerOptionsForGoal().then(list => {
+      if (!sel) return;
+      sel.innerHTML = '<option value="">선택 안 함 (미정)</option>' + list.map(t => `<option value="${t.id}" data-name="${t.name}" ${t.id === defId ? 'selected' : ''}>${t.name}</option>`).join('');
+    }).catch(() => {});
+  }
+  function _upReadPay() {
+    const g = k => { const el = document.getElementById('up3-' + k); return el ? _upMoney(el) : 0; };
+    return { cash: g('cash'), card: g('card'), transfer: g('transfer') };
+  }
+  function _upPayUpdate() {
+    const el = document.getElementById('up3-unpaid');
+    if (!el) return;
+    const p = _upReadPay();
+    const left = window._upCtx.net - p.cash - p.card - p.transfer;
+    if (left < 0) { el.textContent = '받은 금액이 받을 금액보다 ' + (-left).toLocaleString() + '원 많아요'; el.style.color = '#ef4444'; }
+    else if (left > 0) { el.textContent = '미수금 ' + left.toLocaleString() + '원'; el.style.color = '#ef4444'; }
+    else { el.textContent = '✓ 완납'; el.style.color = '#22c55e'; }
+  }
+  function _upFullPay(method) {
+    ['cash', 'card', 'transfer'].forEach(m => {
+      const el = document.getElementById('up3-' + m);
+      if (el) el.value = (m === method ? window._upCtx.net : 0).toLocaleString();
+    });
+    _upPayUpdate();
+  }
+
+  async function _confirmUpgrade() {
+    const ctx = window._upCtx;
+    if (!ctx || ctx.busy) return;
+    const err = _upValidateRows();
+    if (err) { showToast(err, 'error'); return; }
+    const pay = _upReadPay();
+    const net = ctx.rows.reduce((s, r) => s + _upRowNet(r), 0);
+    if (pay.cash + pay.card + pay.transfer > net) { showToast('받은 금액이 받을 금액보다 많아요.', 'error'); return; }
+    ctx.busy = true;
+    const btn = document.getElementById('up3-confirm-btn');
+    if (btn) { btn.disabled = true; btn.textContent = '처리 중...'; }
+    try {
+      const phone = ctx.phone;
+      const todayStr = _todayISO();
+      const newKey = todayStr + '_' + Date.now();
+      const now = Date.now();
+      const staffSel = document.getElementById('up3-staff');
+      const staffId = staffSel ? staffSel.value : '';
+      const staffName = staffId ? (staffSel.options[staffSel.selectedIndex].getAttribute('data-name') || '') : '';
+      // 받은 돈을 항목 순서대로 나눠 담기 (수단별로 각 항목의 받을 금액 한도까지)
+      const alloc = ctx.rows.map(r => ({ net: _upRowNet(r), cash: 0, card: 0, transfer: 0 }));
+      ['cash', 'card', 'transfer'].forEach(m => {
+        let left = pay[m];
+        alloc.forEach(a => {
+          const cap = a.net - a.cash - a.card - a.transfer;
+          const take = Math.max(0, Math.min(left, cap));
+          a[m] += take; left -= take;
+        });
+      });
+      const totNew = ctx.rows.reduce((s, r) => s + r.price, 0);
+      const credit = ctx.rows.reduce((s, r) => s + r.credit, 0);
+      const info = ctx.info;
+      const newC = {
+        name: info.name, phone, birth: info.birth, gender: info.gender, address: info.address,
+        memo: '⬆️ 업그레이드 (새 상품 ' + totNew.toLocaleString() + '원 − 기존 인정 ' + credit.toLocaleString() + '원 = ' + net.toLocaleString() + '원)',
+        type: info.type === 're' ? 're' : 'new', isUpgrade: true,
+        signDate: todayStr, createdAt: now, registeredBy: localStorage.getItem('current_user') || 'admin',
+        salesStaffId: staffId, salesStaffName: staffName
+      };
+      const updates = {};
+      const lockerChecks = [];
+      ctx.rows.forEach((r, i) => {
+        const old = r.oldId !== null ? ctx.olds.find(o => o.id === r.oldId) : null;
+        const a = alloc[i];
+        const upgradeIn = { credit: r.credit, fullPrice: r.price, date: todayStr, processedAt: now };
+        if (old) {
+          upgradeIn.fromItems = [{ contractKey: old.contractKey, progKey: old.kind === 'extra' ? 'extra:' + old.extKey : old.progKey }];
+          upgradeIn.fromLabel = old.label + (old.months ? ' ' + old.months + '개월' : '');
+        }
+        const data = { months: r.months, price: a.net, cash: a.cash, card: a.card, transfer: a.transfer, startDate: r.start, endDate: r.end, upgradeIn };
+        if (r.kind === 'prog') {
+          data.count = 0;
+          newC.programs = newC.programs || {};
+          newC.programs[r.progKey] = data;
+        } else {
+          if (r.extKey === 'locker' && old) {
+            data.lockerNo = old.data.lockerNo || ''; data.lockerCatId = old.data.lockerCatId || ''; data.lockerKey = old.data.lockerKey || '';
+            if (data.lockerKey) lockerChecks.push({ key: data.lockerKey, start: r.start, end: r.end });
+          }
+          newC.extras = newC.extras || {};
+          newC.extras[r.extKey] = data;
+        }
+        if (old) updates['contracts/' + phone + '/' + old.contractKey + '/' + old.rel + '/upgradeOut'] = { toContractKey: newKey, date: todayStr, processedAt: now, credit: old.price };
+      });
+      // 락카 자리의 날짜/연결 계약만 갱신 (자물쇠 번호·회원 정보는 그대로)
+      const lockerNow = [];
+      for (const lc of lockerChecks) {
+        const ls = await db.ref('lockers/' + lc.key).once('value');
+        const lv = ls.val();
+        if (lv && lv.phone === phone) {
+          updates['lockers/' + lc.key + '/startDate'] = lc.start;
+          updates['lockers/' + lc.key + '/endDate'] = lc.end;
+          updates['lockers/' + lc.key + '/linkedContract'] = { phone, contractKey: newKey };
+          lockerNow.push(lc);
+        }
+      }
+      updates['contracts/' + phone + '/' + newKey] = newC;
+      await db.ref().update(updates);
+      lockerNow.forEach(lc => { if (lockerData[lc.key]) { lockerData[lc.key].startDate = lc.start; lockerData[lc.key].endDate = lc.end; lockerData[lc.key].linkedContract = { phone, contractKey: newKey }; } });
+      _invalidateRevenueCache();
+      document.getElementById('app-upgrade-modal')?.remove();
+      window._upCtx = null;
+      showToast('✅ 상품 업그레이드 완료!', 'success');
+      _renderMdContracts(phone);
+      try { _renderMdClassStatus(phone, cachedMembers[phone]); } catch (e2) { console.error('회원권현황 갱신 오류(무시):', e2); }
+      try { renderLockerStatus(); } catch (e3) { /* 락카 탭이 아직 안 열렸으면 무시 */ }
+    } catch (e) {
+      ctx.busy = false;
+      showToast('업그레이드 처리 실패: ' + e.message, 'error');
+      const b2 = document.getElementById('up3-confirm-btn');
+      if (b2) { b2.disabled = false; b2.textContent = '업그레이드 확정'; }
+    }
+  }
+
+  window.startUpgrade = startUpgrade;
+  window._renderUpgradeStep1 = _renderUpgradeStep1;
+  window._renderUpgradeStep2 = _renderUpgradeStep2;
+  window._upToggleOld = _upToggleOld;
+  window._upStep1Next = _upStep1Next;
+  window._upAddRow = _upAddRow;
+  window._upRemoveRow = _upRemoveRow;
+  window._upRowEdit = _upRowEdit;
+  window._upStep2Next = _upStep2Next;
+  window._upPayUpdate = _upPayUpdate;
+  window._upFullPay = _upFullPay;
+  window._confirmUpgrade = _confirmUpgrade;
+
   // 처리(휴회/환불/양도-보낸쪽/프로그램변경-보낸쪽) 취소 — 사용여부와 무관하게 바로 취소, 기록 안 남기고 원래 상태로 복원
   // (만약 이미 일부 사용된 상태였다면, 취소 후 '정보 수정'에서 관리자가 잔여횟수/날짜를 직접 보정)
   async function cancelProcessedAction(type, phone, contractKey, progKey) {
+    // 프로그램 변경/업그레이드는 새 계약까지 함께 정리해야 하므로 별도 로직 사용
+    if (type === 'progChangeOut' || type === 'upgradeOut') { return _cancelChainedAction(type, phone, contractKey, progKey); }
     showConfirm('정말 취소하시겠어요?\n원래 상태로 복원되고, 취소 기록은 남지 않아요.', async () => {
       try {
         const snap = await db.ref('contracts/' + phone + '/' + contractKey).once('value');
@@ -6244,6 +6818,11 @@
       style="margin-top:3px;font-size:10px;color:var(--text-sub);background:none;border:1px solid var(--border);border-radius:5px;padding:2px 7px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">↩️ 취소</button>`;
   }
 
+  function _upgradeInNote(u) {
+    const base = u.fromLabel ? '⬆️ ' + u.fromLabel + '에서 업그레이드 (기존 ' + (u.credit||0).toLocaleString() + '원 인정)' : '⬆️ 업그레이드로 새로 추가';
+    return `<div style="font-size:10.5px;color:#3b82f6;font-weight:700;">${base} · 새 상품가 ${(u.fullPrice||0).toLocaleString()}원</div>`;
+  }
+
   function _renderItemStatusBadge(data, phone, contractKey, progKey) {
     if (data.isMigrated) {
       return `<div style="font-size:10.5px;color:#0ea5e9;font-weight:700;">📥 이관데이터 (${data.startDate||''}~${data.endDate||''}, 결제정보 없음)</div>`;
@@ -6271,6 +6850,10 @@
       const mergedNote = (o.mergedCount && o.mergedCount > 1) ? ' (' + o.mergedLabel + ' 합산 1회 발생)' : '';
       return `<div style="font-size:10.5px;color:#f59e0b;font-weight:700;">🔄 ${REFUND_PROG_NAMES[o.toProgKey] || getProgLabel(o.toProgKey)}로 변경됨${settleLabel}${mergedNote} · <span style="white-space:nowrap;">${o.date || ''}</span></div>${_renderCancelBtn('progChangeOut', phone, contractKey, progKey)}`;
     }
+    if (data.upgradeOut) {
+      const u = data.upgradeOut;
+      return `<div style="font-size:10.5px;color:#f59e0b;font-weight:700;">⬆️ 업그레이드됨 → <span style="white-space:nowrap;">${u.date || ''}</span> 새 계약 (${(u.credit||0).toLocaleString()}원 인정)</div>${_renderCancelBtn('upgradeOut', phone, contractKey, progKey)}`;
+    }
     if (data.progChangeIn) {
       const i = data.progChangeIn;
       const settleLabel = i.diff > 0 ? ' · 추가결제 ' + (i.settleAmount||0).toLocaleString() + '원'
@@ -6284,6 +6867,7 @@
     const paid = (data.cash||0) + (data.card||0) + (data.transfer||0);
     const unpaid = amt - paid;
     const methodLabel = _paymentMethodLabel(data);
+    const upNote = data.upgradeIn ? _upgradeInNote(data.upgradeIn) : '';
     const methodPrefix = methodLabel ? methodLabel + ' · ' : '';
     const holdNote = (data.holdHistory && Object.keys(data.holdHistory).length)
       ? ' · 휴회누적 ' + Object.values(data.holdHistory).reduce((s,x)=>s+(x.actualDays||0),0) + '일'
@@ -6292,9 +6876,9 @@
     const settleNote = (data.unpaidSettledAt && settleAmt > 0)
       ? ' <span style="color:var(--text-hint);font-weight:600;">(최초 ' + (paid - settleAmt).toLocaleString() + '원 + ' + data.unpaidSettledAt + ' 추가정산 ' + settleAmt.toLocaleString() + '원)</span>'
       : (data.unpaidSettledAt ? ' <span style="color:var(--text-hint);font-weight:600;">(' + data.unpaidSettledAt + ' 정산)</span>' : '');
-    return unpaid > 0
+    return upNote + (unpaid > 0
       ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">${methodPrefix}미수금 ${unpaid.toLocaleString()}원${holdNote}</div>`
-      : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodPrefix}완납 ✓${settleNote}${holdNote}</div>`;
+      : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodPrefix}완납 ✓${settleNote}${holdNote}</div>`);
   }
 
   // 현금/카드/계좌 중 실제로 결제된 수단만 골라서 표시용 문자열로 만듦 (한 가지면 이름만, 여러 개면 금액과 함께 + 로 연결)
@@ -6389,7 +6973,7 @@
     </div>` : '';
 
     // 프로그램 없이 부가서비스만 있는 계약(락카탭 직접배정 등)은 신규/재등록 대신 "부가서비스"로 표시
-    const typeLabel = items.length === 0 && extrasList.length > 0 ? '부가서비스' : (c.isProgChange ? '변경' : (c.type === 're' ? '재등록' : (c.type === 'progChange' ? '변경' : (c.type === 'import' ? '이관' : '신규'))));
+    const typeLabel = items.length === 0 && extrasList.length > 0 ? '부가서비스' : (c.isUpgrade ? '업그레이드' : c.isProgChange ? '변경' : (c.type === 're' ? '재등록' : (c.type === 'progChange' ? '변경' : (c.type === 'import' ? '이관' : '신규'))));
 
     return `<div style="background:var(--card);border-radius:10px;padding:16px;border:1px solid var(--border);">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;">
@@ -6593,9 +7177,11 @@
     const endLabel = _normDate(e.endDate);
     const monthsLabel = e.months ? e.months + '개월' : '-';
     const methodLabel = _paymentMethodLabel(e);
-    const statusHtml = e.refund
+    const statusHtml = e.upgradeOut
+      ? `<div style="font-size:10.5px;color:#f59e0b;font-weight:700;">⬆️ 업그레이드됨 → ${e.upgradeOut.date || ''} (${(e.upgradeOut.credit||0).toLocaleString()}원 인정)</div>${_renderCancelBtn('upgradeOut', phone, contractKey, 'extra:' + extKey)}`
+      : e.refund
       ? `<div style="font-size:10.5px;color:#a855f7;font-weight:700;">🔻 환불완료 ${(e.refund.refundAmount||0).toLocaleString()}원</div>`
-      : (unpaid > 0
+      : (e.upgradeIn ? _upgradeInNote(e.upgradeIn) : '') + (unpaid > 0
         ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">미수금 ${unpaid.toLocaleString()}원</div>`
         : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodLabel ? methodLabel + ' · ' : ''}완납 ✓</div>`);
     const extStaffName = e.salesStaffName || contractSalesStaffName || '';
@@ -6627,6 +7213,7 @@
       { icon: '📄', name: '계약서 보기/인쇄', act: 'contract' },
       { icon: '💰', name: '환불', act: 'refund' },
       { icon: '🔁', name: '양도', act: 'transfer' },
+      { icon: '⬆️', name: '상품 업그레이드 (기간 유지)', act: 'upgrade' },
       { icon: '🔄', name: '프로그램 변경', act: 'change' },
       { icon: '⏸️', name: '정지/휴회', act: 'pause' },
     ];
@@ -6844,6 +7431,12 @@
       startTransfer(phone, contractKeyOrKeys, progKey);
       return;
     }
+    if (act === 'upgrade') {
+      document.querySelectorAll('.contract-action-menu').forEach(m => m.style.display = 'none');
+      if (contractKeyOrKeys.indexOf(',') !== -1) { showToast('합쳐진 카드에서는 업그레이드를 쓸 수 없어요. 계약서 한 건씩 열어서 눌러주세요.', 'error'); return; }
+      startUpgrade(phone, contractKeyOrKeys);
+      return;
+    }
     if (act === 'change' && contractKeyOrKeys.indexOf(',') === -1) {
       document.querySelectorAll('.contract-action-menu').forEach(m => m.style.display = 'none');
       startProgChange(phone, contractKeyOrKeys, progKey);
@@ -6869,6 +7462,7 @@
       if (progKey) {
         const item = items.find(it => it.progKey === progKey);
         if (!item) { showToast('해당 항목을 찾을 수 없어요.', 'error'); return; }
+        if (item.data.upgradeOut) { showToast('업그레이드된 이용권은 수정할 수 없어요. 새 계약을 수정하거나 ↩️ 취소 후 수정해주세요.', 'error'); return; }
         _renderItemEditForm(phone, contractKey, item);
         return;
       }
@@ -7051,6 +7645,8 @@
     if (!ctx) return;
     showConfirm('이 항목을 삭제하시겠어요?\n매출통계에서도 제외되고, 되돌릴 수 없어요.\n(같은 계약서의 다른 항목은 그대로 남아요)', async () => {
       try {
+        const chk = await db.ref('contracts/' + ctx.phone + '/' + ctx.contractKey + '/' + (ctx.pkgIndex === null ? 'programs/' : 'packages/' + ctx.pkgIndex + '/items/') + ctx.progKey + '/upgradeIn').once('value');
+        if (chk.exists()) { showToast('업그레이드로 생긴 항목은 삭제할 수 없어요. 기존 항목의 ↩️ 취소를 사용해주세요.', 'error'); return; }
         const basePath = ctx.pkgIndex === null
           ? 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/programs/' + ctx.progKey
           : 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/packages/' + ctx.pkgIndex + '/items/' + ctx.progKey;
@@ -7074,6 +7670,7 @@
   function openExtraEditModal(phone, contractKey, extraKey) {
     db.ref('contracts/' + phone + '/' + contractKey + '/extras/' + extraKey).once('value').then(snap => {
       if (!snap.exists()) { showToast('해당 항목을 찾을 수 없어요.', 'error'); return; }
+      if (snap.val().upgradeOut) { showToast('업그레이드된 항목은 수정할 수 없어요. 새 계약을 수정하거나 ↩️ 취소 후 수정해주세요.', 'error'); return; }
       _renderExtraEditForm(phone, contractKey, extraKey, snap.val());
     });
   }
@@ -7204,6 +7801,8 @@
     if (!ctx) return;
     showConfirm('이 항목을 삭제하시겠어요?\n매출통계에서도 제외되고, 되돌릴 수 없어요.\n(실제 배정된 락카는 그대로 유지돼요 — 락카를 해제하려면 락카탭에서 해제해주세요)', async () => {
       try {
+        const chk = await db.ref('contracts/' + ctx.phone + '/' + ctx.contractKey + '/extras/' + ctx.extraKey + '/upgradeIn').once('value');
+        if (chk.exists()) { showToast('업그레이드로 생긴 항목은 삭제할 수 없어요. 기존 항목의 ↩️ 취소를 사용해주세요.', 'error'); return; }
         const basePath = 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/extras/' + ctx.extraKey;
         await db.ref(basePath + '/deleted').set({ at: Date.now() });
         _invalidateRevenueCache();
@@ -7233,7 +7832,7 @@
       }
       const progItems = _flattenContractItems(snap.val()).filter(it => _isItemEligible(it.data));
       const extraItems = Object.entries(snap.val().extras || {})
-        .filter(([, e]) => !e.deleted && !e.refund)
+        .filter(([, e]) => !e.deleted && !e.refund && !e.upgradeOut)
         .map(([key, e]) => ({ progKey: 'extra:' + key, data: e, pkgName: null, pkgIndex: null }));
       const items = progItems.concat(extraItems);
       if (items.length === 1) {
@@ -7297,6 +7896,7 @@
         const e = (c.extras || {})[extKey];
         if (!e) { showToast('해당 항목을 찾을 수 없어요.', 'error'); return; }
         if (e.refund) { showToast('이미 환불된 항목이에요.', 'error'); return; }
+        if (e.upgradeOut) { showToast('업그레이드된 항목은 환불할 수 없어요.', 'error'); return; }
         _renderRefundForm(phone, contractKey, { progKey, data: e, pkgName: null, pkgIndex: null });
         return;
       }
@@ -7305,6 +7905,7 @@
       if (!item) { showToast('해당 프로그램을 찾을 수 없어요.', 'error'); return; }
       if (item.data.refund) { showToast('이미 환불된 프로그램이에요.', 'error'); return; }
       if (item.data.transferOut) { showToast('양도된 프로그램은 환불할 수 없어요.', 'error'); return; }
+      if (item.data.upgradeOut) { showToast('업그레이드된 프로그램은 환불할 수 없어요.', 'error'); return; }
       _renderRefundForm(phone, contractKey, item);
     });
   }
@@ -7322,6 +7923,7 @@
     const isPeriod = ctProgramIsPeriodBased(progKey);
     const price = data.price || 0;
     const startDate = data.startDate || '';
+    if (data.upgradeIn) showToast('⬆️ 업그레이드로 생긴 항목이에요. 이 항목 금액은 차액(' + price.toLocaleString() + '원)만 기록돼 있어요. 환불금액을 꼭 확인해주세요.', 'error');
     const today = new Date();
     const todayStr = today.getFullYear() + '-' + String(today.getMonth()+1).padStart(2,'0') + '-' + String(today.getDate()).padStart(2,'0');
 
@@ -23502,7 +24104,7 @@ td { border:0.5px solid #aaa; padding:3px 5px; vertical-align:middle; line-heigh
     let needsTrainer = false;
     contracts.forEach(c => {
       _flattenContractItems(c).forEach(it => {
-        if (!it.data || it.data.refund || it.data.transferOut || it.data.progChangeOut) return;
+        if (!it.data || it.data.refund || it.data.transferOut || it.data.progChangeOut || it.data.upgradeOut) return;
         if (ctProgramTrainerRequired(it.progKey)) needsTrainer = true;
         if (it.data.trainerId) ids.add(it.data.trainerId);
       });

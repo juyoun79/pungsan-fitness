@@ -7997,7 +7997,7 @@
       });
       items.forEach(([k, d]) => {
         if (k !== '기구필라테스그룹' || !d || typeof d !== 'object') return;
-        if (d.deleted || d.refund || d.transferOut || d.progChangeOut) return;
+        if (d.deleted || d.refund || d.transferOut || d.progChangeOut || d.upgradeOut) return;
         hasItem = true;
         let raw = d.endDate;
         if (d.activeHold && d.activeHold.newEndDate && _pgPad(d.activeHold.newEndDate) > _pgPad(raw)) raw = d.activeHold.newEndDate;
