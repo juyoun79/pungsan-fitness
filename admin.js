@@ -5974,6 +5974,11 @@
         if (d.unpaidSettledAt) events.push({ date: d.unpaidSettledAt, ts: (c.createdAt || 0) + 1, label: `💳 ${label} 미수금 정산 완료${d.unpaidSettleAmount ? ' (' + d.unpaidSettleAmount.toLocaleString() + '원)' : ''}` });
         if (d.refund) events.push({ date: d.refund.date || '', ts: d.refund.processedAt || 0, label: `↩️ ${label} 환불 · ${(d.refund.refundAmount || 0).toLocaleString()}원` });
         if (d.activeHold) events.push({ date: d.activeHold.startDate || '', ts: d.activeHold.processedAt || 0, label: `⏸️ ${label} 휴회 시작 · ${d.activeHold.days || ''}일` });
+        _holdHistoryList(d).forEach(h => {
+          events.push({ date: h.start, ts: h.createdAt, label: h.days > 0
+            ? `⏸️ ${label} 휴회 · ${h.start.slice(5)} ~ ${h.last.slice(5)} (실제 ${h.days}일${h.planned && h.planned !== h.days ? ', 계획 ' + h.planned + '일' : ''})`
+            : `⏸️ ${label} 휴회 해제 (휴회 시작일에 바로 출석${h.planned ? ', 계획 ' + h.planned + '일' : ''})` });
+        });
       };
       items.forEach(it => pushItemEvents(it.progKey, it.data));
       extras.forEach(([k, e]) => pushItemEvents('extra:' + k, e));
@@ -6818,6 +6823,29 @@
       style="margin-top:3px;font-size:10px;color:var(--text-sub);background:none;border:1px solid var(--border);border-radius:5px;padding:2px 7px;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">↩️ 취소</button>`;
   }
 
+  // 끝난 휴회 기록(holdHistory) 정리 — 시작일이 없는 옛 데이터는 건너뛰고, 일수가 없으면 0으로 처리
+  function _holdHistoryList(data) {
+    return Object.values((data && data.holdHistory) || {})
+      .filter(h => h && typeof h.startDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(h.startDate))
+      .map(h => {
+        const n = Number(h.actualDays) || 0;
+        const start = h.startDate.slice(0, 10);
+        const last = n > 0 ? _isoDate(new Date(new Date(start + 'T00:00:00').getTime() + (n - 1) * 86400000)) : start;
+        return { start, last, days: n, planned: Number(h.plannedDays) || 0, createdAt: h.createdAt || 0 };
+      })
+      .sort((a, b) => a.start.localeCompare(b.start));
+  }
+  // 계약 카드용: 누르면 펼쳐지는 "휴회누적 N일" + 날짜별 내역 (0일로 바로 해제된 기록은 카드에서 제외)
+  function _holdHistoryCardParts(data) {
+    const list = _holdHistoryList(data).filter(h => h.days > 0);
+    if (!list.length) return { note: '', detail: '' };
+    const total = list.reduce((s, h) => s + h.days, 0);
+    const note = ' · <span onclick="var d=this.parentNode.nextElementSibling;if(d&&d.dataset.holdDetail){d.style.display=d.style.display===\'none\'?\'block\':\'none\';}" style="cursor:pointer;text-decoration:underline dotted;">휴회누적 ' + total + '일 ▾</span>';
+    const detail = '<div data-hold-detail="1" style="display:none;font-size:10.5px;color:var(--text-sub);font-weight:500;line-height:1.6;margin-top:2px;">'
+      + list.map(h => '⏸️ ' + h.start.slice(5) + ' ~ ' + h.last.slice(5) + ' (' + h.days + '일)').join('<br>') + '</div>';
+    return { note, detail };
+  }
+
   function _upgradeInNote(u) {
     const base = u.fromLabel ? '⬆️ ' + u.fromLabel + '에서 업그레이드 (기존 ' + (u.credit||0).toLocaleString() + '원 인정)' : '⬆️ 업그레이드로 새로 추가';
     return `<div style="font-size:10.5px;color:#3b82f6;font-weight:700;">${base} · 새 상품가 ${(u.fullPrice||0).toLocaleString()}원</div>`;
@@ -6869,16 +6897,16 @@
     const methodLabel = _paymentMethodLabel(data);
     const upNote = data.upgradeIn ? _upgradeInNote(data.upgradeIn) : '';
     const methodPrefix = methodLabel ? methodLabel + ' · ' : '';
-    const holdNote = (data.holdHistory && Object.keys(data.holdHistory).length)
-      ? ' · 휴회누적 ' + Object.values(data.holdHistory).reduce((s,x)=>s+(x.actualDays||0),0) + '일'
-      : '';
+    const holdParts = _holdHistoryCardParts(data);
+    const holdNote = holdParts.note;
+    const holdDetail = holdParts.detail;
     const settleAmt = data.unpaidSettleAmount || 0;
     const settleNote = (data.unpaidSettledAt && settleAmt > 0)
       ? ' <span style="color:var(--text-hint);font-weight:600;">(최초 ' + (paid - settleAmt).toLocaleString() + '원 + ' + data.unpaidSettledAt + ' 추가정산 ' + settleAmt.toLocaleString() + '원)</span>'
       : (data.unpaidSettledAt ? ' <span style="color:var(--text-hint);font-weight:600;">(' + data.unpaidSettledAt + ' 정산)</span>' : '');
     return upNote + (unpaid > 0
-      ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">${methodPrefix}미수금 ${unpaid.toLocaleString()}원${holdNote}</div>`
-      : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodPrefix}완납 ✓${settleNote}${holdNote}</div>`);
+      ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">${methodPrefix}미수금 ${unpaid.toLocaleString()}원${holdNote}</div>${holdDetail}`
+      : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodPrefix}완납 ✓${settleNote}${holdNote}</div>${holdDetail}`);
   }
 
   // 현금/카드/계좌 중 실제로 결제된 수단만 골라서 표시용 문자열로 만듦 (한 가지면 이름만, 여러 개면 금액과 함께 + 로 연결)
@@ -7177,13 +7205,14 @@
     const endLabel = _normDate(e.endDate);
     const monthsLabel = e.months ? e.months + '개월' : '-';
     const methodLabel = _paymentMethodLabel(e);
+    const exHold = _holdHistoryCardParts(e);
     const statusHtml = e.upgradeOut
       ? `<div style="font-size:10.5px;color:#f59e0b;font-weight:700;">⬆️ 업그레이드됨 → ${e.upgradeOut.date || ''} (${(e.upgradeOut.credit||0).toLocaleString()}원 인정)</div>${_renderCancelBtn('upgradeOut', phone, contractKey, 'extra:' + extKey)}`
       : e.refund
       ? `<div style="font-size:10.5px;color:#a855f7;font-weight:700;">🔻 환불완료 ${(e.refund.refundAmount||0).toLocaleString()}원</div>`
       : (e.upgradeIn ? _upgradeInNote(e.upgradeIn) : '') + (unpaid > 0
-        ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">미수금 ${unpaid.toLocaleString()}원</div>`
-        : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodLabel ? methodLabel + ' · ' : ''}완납 ✓</div>`);
+        ? `<div style="font-size:10.5px;color:#ef4444;font-weight:700;">미수금 ${unpaid.toLocaleString()}원${exHold.note}</div>${exHold.detail}`
+        : `<div style="font-size:10.5px;color:#22c55e;font-weight:600;">${methodLabel ? methodLabel + ' · ' : ''}완납 ✓${exHold.note}</div>${exHold.detail}`);
     const extStaffName = e.salesStaffName || contractSalesStaffName || '';
     const extStaffLink = `<span onclick="openAssignItemSalesStaff('${phone}','${contractKey}','${extKey}',null,'extra')" style="cursor:pointer;color:${extStaffName ? 'var(--text)' : 'var(--text-hint)'};text-decoration:underline dotted;">${extStaffName || '미정'} ✏️</span>`;
     return `<div class="md-item-row" style="padding:8px 0;border-top:1px solid var(--border);">
