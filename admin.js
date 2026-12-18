@@ -1670,9 +1670,16 @@
     soon:   { label: '만기예정', cls: 'tv-o' },
     end:    { label: '기간만료', cls: 'tv-r' },
     grpend: { label: '그룹 종료', cls: 'tv-o2' },
-    unpaid: { label: '미수금',   cls: 'tv-p' }
+    unpaid: { label: '미수금',   cls: 'tv-p' },
+    cloth:  { label: '👕 운동복',  cls: 'tv-c' },
+    locker: { label: '🔑 락카',    cls: 'tv-k' },
+    lockersoon: { label: '🔑 락카 만료임박', cls: 'tv-o' },
+    lockerend:  { label: '🔑 락카 만료', cls: 'tv-r' },
+    lockerfix:  { label: '🔑 락카 정리필요', cls: 'tv-r' },
+    lockerno:   { label: '🔑 번호 미배정', cls: 'tv-o2' },
+    lockercheck: { label: '🔑 락카 확인필요', cls: 'tv-r' } // 필터 전용 (카드에는 붙지 않음: 만료·정리필요·번호미배정 모음)
   };
-  const _TV_PRIORITY = { unpaid: 0, end: 1, grpend: 2, soon: 2, new: 3, re: 3 }; // 주의 회원 먼저 정렬용 (작을수록 먼저)
+  const _TV_PRIORITY = { unpaid: 0, end: 1, lockerend: 2, lockerfix: 2, lockerno: 2, lockersoon: 2, grpend: 2, soon: 2, new: 3, re: 3, cloth: 3, locker: 3 }; // 주의 회원 먼저 정렬용 (작을수록 먼저)
 
   function _tvEsc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1717,7 +1724,7 @@
       .tv-plan.tv-dead{color:#c0392b;}
       .tv-bds{display:flex;flex-wrap:wrap;gap:4px;min-height:18px;}
       .tv-bd{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:10px;color:#fff;white-space:nowrap;}
-      .tv-g{background:#2e9e5b;} .tv-b{background:#1a6fd4;} .tv-o{background:#f08c00;} .tv-o2{background:#e8590c;} .tv-r{background:#d64545;} .tv-p{background:#8e44ad;}
+      .tv-g{background:#2e9e5b;} .tv-b{background:#1a6fd4;} .tv-o{background:#f08c00;} .tv-o2{background:#e8590c;} .tv-r{background:#d64545;} .tv-p{background:#8e44ad;} .tv-c{background:#0f9ba8;} .tv-k{background:#4a6fa5;}
       .tv-why{font-size:11px;color:var(--text-sub);line-height:1.4;word-break:keep-all;}
       .tv-morebtn{display:block;margin:12px auto 0;border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:8px;padding:8px 18px;font-size:13px;cursor:pointer;font-family:inherit;}
     `;
@@ -1878,6 +1885,41 @@
 
   // 회원 1명의 배지 키 목록 (표시 순서: 신규/재등록 → 만기예정 → 기간만료/그룹 종료 → 미수금)
   //  기간만료: 헬스/GX가 모두 끝났거나(PT가 남아 있어도), 이용권 전체가 끝남 / 그룹 종료: 그룹 필라테스만 끝나고 다른 이용권은 남음
+  // 오늘 방문 카드의 락카 배지 상태 계산 — 반환: null(표시 없음) 또는 { key, no, days }
+  //  · 번호가 배정돼 있으면 락카 탭의 날짜를 우선, 없으면 계약 날짜 · 계약은 있었는데 지금 유효한 게 없고 번호만 남았으면 '정리필요'
+  //  · 번호가 없는데 유효한 락카 계약이 있으면 '번호 미배정' · 환불/양도/삭제된 락카는 표시 안 함
+  function _tvLockerBadge(info, entries, lockerNodes) {
+    const latest = _clothLatest(entries);
+    const key = info && info.lockerKey ? String(info.lockerKey) : '';
+    if (!key) {
+      if (latest && _daysUntil(latest.end) !== null && _daysUntil(latest.end) >= 0) return { key: 'lockerno', no: '', days: _daysUntil(latest.end) };
+      return null;
+    }
+    const no = String((lockerNodes && lockerNodes[key] && lockerNodes[key].lockerNo) || key.split('_').pop());
+    if (entries.length && !latest) return { key: 'lockerfix', no, days: null };
+    const node = (lockerNodes && lockerNodes[key]) || null;
+    let end = node ? _normalizeImportDate(_normDate(node.endDate)) : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) end = latest ? latest.end : '';
+    if (!end) return { key: 'locker', no, days: null }; // 계약 없이 직접 배정한 락카 (기간 정보 없음)
+    const days = _daysUntil(end);
+    if (days === null) return { key: 'locker', no, days: null };
+    return { key: days < 0 ? 'lockerend' : (days <= _expiringThresholdDays ? 'lockersoon' : 'locker'), no, days };
+  }
+  const _TV_LOCKER_KEYS = ['locker', 'lockersoon', 'lockerend', 'lockerfix', 'lockerno'];
+  const _TV_LOCKER_CHECK_KEYS = ['lockerend', 'lockerfix', 'lockerno'];
+  function _tvBadgeText(k, m) {
+    const lb = m && m.lockerBadge;
+    if (_TV_LOCKER_KEYS.includes(k) && lb) {
+      if (k === 'lockerno') return '🔑 번호 미배정';
+      const base = '🔑 ' + lb.no + '번';
+      if (k === 'lockersoon') return base + ' D-' + lb.days;
+      if (k === 'lockerend') return base + ' 만료';
+      if (k === 'lockerfix') return base + ' 정리필요';
+      return base;
+    }
+    return _TV_BADGES[k].label;
+  }
+
   function _tvBadgeKeys(m, plan, st) {
     const keys = [];
     if (!m) return keys;
@@ -1888,6 +1930,9 @@
     if (st.end) keys.push('end');
     else if (st.grpEnd) keys.push('grpend');
     if (m.hasUnpaid) keys.push('unpaid');
+    // 운동복 — 기간이 남은 이용자 (만료·환불·양도는 표시 안 함). 요금 미수금은 위의 '미수금' 배지가 대신 알려줌
+    if (m.clothEnd) { const cd = _daysUntil(m.clothEnd); if (cd !== null && cd >= 0) keys.push('cloth'); }
+    if (m.lockerBadge) keys.push(m.lockerBadge.key);
     return keys;
   }
 
@@ -1940,7 +1985,7 @@
     if (memberReady) _lastMemberData.forEach(m => { byPhone[m.phone] = m; });
 
     // 지난 날짜에서는 "신규등록/재등록" 배지를 쓰지 않음 (오늘 기준으로 계산되는 값이라 그날의 상태가 아님)
-    const hiddenBadges = isPast ? ['new', 're'] : [];
+    const hiddenBadges = isPast ? ['new', 're', 'cloth', 'locker', 'lockercheck'].concat(_TV_LOCKER_KEYS) : [];
     const activeFilter = hiddenBadges.includes(_tvFilter) ? null : _tvFilter;
     const sourceRows = isPast ? _tvPastRows : _tvRows;
 
@@ -1955,11 +2000,18 @@
     });
 
     // 배지별 인원수 (범례에 표시)
-    const counts = { new: 0, re: 0, soon: 0, end: 0, grpend: 0, unpaid: 0 };
-    cards.forEach(c => c.badges.forEach(k => { counts[k]++; }));
+    const counts = { new: 0, re: 0, soon: 0, end: 0, grpend: 0, unpaid: 0, cloth: 0, locker: 0, lockersoon: 0, lockerend: 0, lockerfix: 0, lockerno: 0, lockercheck: 0 };
+    cards.forEach(c => c.badges.forEach(k => {
+      counts[k]++;
+      if (_TV_LOCKER_KEYS.includes(k) && k !== 'locker') counts.locker++; // '락카' 칩은 락카 이용자 전체
+      if (_TV_LOCKER_CHECK_KEYS.includes(k)) counts.lockercheck++;
+    }));
 
     // 필터 + 정렬
-    let view = cards.filter(c => !activeFilter || c.badges.includes(activeFilter));
+    let view = cards.filter(c => !activeFilter || (
+      activeFilter === 'locker' ? c.badges.some(k => _TV_LOCKER_KEYS.includes(k))
+      : activeFilter === 'lockercheck' ? c.badges.some(k => _TV_LOCKER_CHECK_KEYS.includes(k))
+      : c.badges.includes(activeFilter)));
     const timeKey = c => c.r.time || '';
     view.sort((a, b) => {
       if (_tvSort === 'alert') {
@@ -1980,7 +2032,7 @@
       ? `<div class="tv-sum">총 방문회원 : <b>${total}</b>명</div><div class="tv-note">회원권 기간과 배지는 오늘 기준이에요.</div>`
       : `<div class="tv-sum">총 방문회원 : <b>${total}</b>명 / 이번 달 총 방문일수 : <b>${_tvMonthDays}</b></div>`;
     if (memberReady) {
-      html += `<div class="tv-legend">` + Object.keys(_TV_BADGES).filter(k => !hiddenBadges.includes(k)).map(k =>
+      html += `<div class="tv-legend">` + Object.keys(_TV_BADGES).filter(k => !hiddenBadges.includes(k) && !(_TV_LOCKER_KEYS.includes(k) && k !== 'locker')).map(k =>
         `<button type="button" class="tv-bd tv-chip ${_TV_BADGES[k].cls} ${activeFilter === k ? 'on' : ''}" onclick="_tvSetFilter('${k}')">${_TV_BADGES[k].label} ${counts[k]}</button>`
       ).join('') + `</div>`;
     }
@@ -2015,7 +2067,7 @@
           const warn = c.badges.includes('soon') ? ' tv-warn' : '';
           planHtml = `<div class="tv-plan${warn}"><span class="tv-pn">${_tvEsc(p.label)}</span>${restTxt ? ' <span class="tv-rest">' + restTxt + '</span>' : ''}<br>${_tvShortDate(p.start)}${p.start && p.end ? ' ~ ' : ''}${_tvShortDate(p.end)}${p.more > 0 ? ' <span class="tv-more">외 ' + p.more + '개</span>' : ''}</div>`;
         }
-        const bds = c.badges.map(k => `<span class="tv-bd ${_TV_BADGES[k].cls}">${_TV_BADGES[k].label}</span>`).join('');
+        const bds = c.badges.map(k => `<span class="tv-bd ${_TV_BADGES[k].cls}">${_tvEsc(_tvBadgeText(k, c.m))}</span>`).join('');
         const totalTxt = r.total == null ? '-' : r.total;
         const totalMeta = isPast ? '' : `<div class="tv-meta">누적 <b>${totalTxt}</b>일</div>`; // 지난 날짜에서는 누적일을 보여주지 않음
         return `<div class="tv-card" onclick="openMemberModal('${_tvEsc(r.phone)}')">
@@ -4388,7 +4440,9 @@
       const monthPrefix = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0') + '-';
 
       // 개인수업(PT/개인필라테스) 잔여횟수는 trainers/*/trainees/{phone}에 있어서, 회원별로 따로 조회하지 않고 한 번만 불러와 맵으로 만들어둠
-      return db.ref('trainers').once('value').then(trainersSnap => {
+      // 락카 탭의 배정·날짜 정보도 한 번만 읽어둠 (오늘 방문 카드의 락카 배지용). 못 읽어도 계약 기준으로 계속 진행
+      return Promise.all([db.ref('trainers').once('value'), db.ref('lockers').once('value').catch(() => null)]).then(([trainersSnap, lockersNodeSnap]) => {
+        const lockerNodes = (lockersNodeSnap && lockersNodeSnap.val()) || {};
         const personalRemainMap = {};
         trainersSnap.forEach(t => {
           const trainees = t.child('trainees');
@@ -4504,11 +4558,14 @@
             const lockerAssigned = !!info.lockerKey;
 
             const clothEntries = [];
+            const lockerEntries = [];
             contractsSnap.forEach(cSnap => {
               const c = cSnap.val();
               if (!c.deleted && c.extras && c.extras.cloth) clothEntries.push(c.extras.cloth);
+              if (!c.deleted && c.extras && c.extras.locker && !c.extras.locker.deleted) lockerEntries.push(c.extras.locker);
             });
             const cloth = _clothLatest(clothEntries);
+            const lockerBadge = _tvLockerBadge(info, lockerEntries, lockerNodes);
             const clothEnd = cloth ? cloth.end : null;
 
             // 성별
@@ -4525,7 +4582,7 @@
             if (pg && pg.remain != null) countRemains.push(pg.remain);
             const minCountRemain = countRemains.length ? Math.min(...countRemains) : null;
 
-            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, progStates, statusFlags, statusText, minRemainDays, minEndDate, clothEnd, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
+            return { phone, info, attendCount, pts: Number(pts) || 0, nick, activeItems, hasUnpaid, unpaidAmount, joinDate, maxEndDate, progNames, progStates, statusFlags, statusText, minRemainDays, minEndDate, clothEnd, lockerBadge, lockerAssigned, gender, age, lastAttendDate, daysSinceLastAttend, minCountRemain, staffIds, regKind, pgRemain: (pg && pg.remain != null) ? pg.remain : null, personalRemain: (personal && personal.remain != null) ? personal.remain : null };
           }).catch(() => {
             const pts = localStorage.getItem('points_' + phone) || '0';
             let attendCount = 0;
