@@ -4641,6 +4641,21 @@
   }
   window.applyMemberFilters = applyMemberFilters;
 
+  // 날짜범위 빠른 버튼 (지난 달 / 이번 달 / 다음 달) — 기준이 '선택 안함'이면 '만료일 기준 (프로그램별)'로 바꿔줌
+  function setMemberDateQuick(kind) {
+    const now = new Date();
+    const off = kind === 'prev' ? -1 : (kind === 'next' ? 1 : 0);
+    const first = new Date(now.getFullYear(), now.getMonth() + off, 1);
+    const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
+    const basis = document.getElementById('mf-date-basis');
+    if (basis && basis.value === 'none') basis.value = 'expire';
+    const st = document.getElementById('mf-date-start'), en = document.getElementById('mf-date-end');
+    if (st) st.value = _isoDate(first);
+    if (en) en.value = _isoDate(last);
+    applyMemberFilters();
+  }
+  window.setMemberDateQuick = setMemberDateQuick;
+
   // 지금 필터/정렬이 적용된 회원 목록 — 화면 표시와 엑셀 내려받기가 똑같은 결과를 쓰도록 따로 분리
   function _getFilteredMemberData() {
     let data = _lastMemberData.slice();
@@ -4651,8 +4666,16 @@
 
     const f = _memberFilters;
     if (f.program !== 'all') data = data.filter(m => m.progNames.includes(f.program));
+    // 프로그램을 골랐으면 상태·날짜범위도 "그 프로그램만" 기준으로 판단 (예: 헬스 + 만료됨 = 헬스가 만료된 회원)
+    const progLabel = f.program !== 'all' ? _tvStripEmoji(f.program) : '';
+    const progsOf = m => (m.progStates || []).filter(p => p.label === progLabel);
     if (f.status === 'valid') data = data.filter(_dashMemberIsValid); // 현황탭 "유효 회원"과 같은 기준
-    else if (f.status !== 'all') data = data.filter(m => !!(m.statusFlags && m.statusFlags[f.status]));
+    else if (f.status !== 'all') {
+      if (f.program !== 'all') {
+        const want = { normal: 'ok', hold: 'hold', expiring: 'soon', partial: 'end', expired: 'end' }[f.status];
+        data = data.filter(m => progsOf(m).some(p => p.key === want));
+      } else data = data.filter(m => !!(m.statusFlags && m.statusFlags[f.status]));
+    }
     if (f.payment !== 'all') data = data.filter(m => (f.payment === 'unpaid') === m.hasUnpaid);
     if (f.locker !== 'all') data = data.filter(m => (f.locker === 'assigned') === m.lockerAssigned);
     const cloth = f.cloth || 'all';
@@ -4689,11 +4712,15 @@
     // 날짜범위 필터 (만료일 또는 가입일 기준, 다른 필터들과 AND로 같이 적용됨)
     if (f.dateBasis !== 'none' && (f.dateStart || f.dateEnd)) {
       data = data.filter(m => {
-        const target = f.dateBasis === 'expire' ? m.maxEndDate : (m.joinDate !== '-' ? m.joinDate : null);
-        if (!target) return false;
-        if (f.dateStart && target < f.dateStart) return false;
-        if (f.dateEnd && target > f.dateEnd) return false;
-        return true;
+        const inRange = t => !!t && !(f.dateStart && t < f.dateStart) && !(f.dateEnd && t > f.dateEnd);
+        if (f.dateBasis === 'expire') {
+          // 프로그램별: 프로그램을 골랐으면 그 프로그램의 종료일, 안 골랐으면 하나라도 그 기간에 끝나는 프로그램이 있으면 통과
+          if (f.program !== 'all') return progsOf(m).some(p => inRange(p.end));
+          const ps = (m.progStates || []).filter(p => p.end);
+          return ps.length ? ps.some(p => inRange(p.end)) : inRange(m.maxEndDate); // 전부 환불·양도한 회원은 처리일 기준
+        }
+        const target = f.dateBasis === 'expireLast' ? m.maxEndDate : (m.joinDate !== '-' ? m.joinDate : null); // 최종 만료일 = 가장 늦은 종료일
+        return inRange(target);
       });
     }
 
@@ -4777,12 +4804,13 @@
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">
       <span style="font-size:12px;color:var(--text-hint);">날짜범위</span>
-      ${sel('mf-date-basis', opt('none','기준 선택 안함',f.dateBasis)+opt('expire','만료일 기준',f.dateBasis)+opt('join','가입일 기준',f.dateBasis))}
+      ${sel('mf-date-basis', opt('none','기준 선택 안함',f.dateBasis)+opt('expire','만료일 기준 (프로그램별)',f.dateBasis)+opt('expireLast','최종 만료일 기준 (전부 끝나는 날)',f.dateBasis)+opt('join','가입일 기준',f.dateBasis))}
       <input id="mf-date-start" type="date" value="${f.dateStart}" onchange="applyMemberFilters()"
         style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12.5px;background:var(--card);color:var(--text);font-family:'Noto Sans KR',sans-serif;">
       <span style="font-size:12px;color:var(--text-hint);">~</span>
       <input id="mf-date-end" type="date" value="${f.dateEnd}" onchange="applyMemberFilters()"
         style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12.5px;background:var(--card);color:var(--text);font-family:'Noto Sans KR',sans-serif;">
+      ${['prev:지난 달', 'this:이번 달', 'next:다음 달'].map(x => { const [k, l] = x.split(':'); return `<button type="button" onclick="setMemberDateQuick('${k}')" style="padding:6px 11px;border-radius:14px;border:1.5px solid var(--border);background:var(--card);color:var(--text);font-size:12px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">${l}</button>`; }).join('')}
       <button type="button" onclick="openMemberExcelExport()" style="margin-left:auto;padding:7px 14px;border-radius:8px;border:1.5px solid #1d7a46;background:#eaf6ef;color:#1d7a46;font-size:12.5px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;white-space:nowrap;">⬇ 엑셀 내려받기</button>
     </div>`;
   }
