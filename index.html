@@ -3004,6 +3004,7 @@
           <div class="search-bar">
             <input type="text" id="member-search" placeholder="이름 또는 전화번호 검색" oninput="searchMembers(this.value)" />
             <button type="button" class="search-bar-reset" onclick="resetMemberSearch()">✕ 초기화</button>
+            <button type="button" id="member-refresh-btn" class="search-bar-reset" onclick="refreshMemberList()" title="다른 기기에서 바뀐 내용까지 최신으로 다시 불러와요 (필터는 그대로)">🔄 새로고침</button>
           </div>
           <div id="member-list-wrap"></div>
         </div>

@@ -4899,9 +4899,43 @@
       gender: 'all', dateBasis: 'none', dateStart: '', dateEnd: '',
       remainMax: 'all', attendGap: 'all', unpaidMin: '', ageBands: new Set(), staff: 'all'
     };
-    loadMemberList('');
+    // 이미 불러온 회원 목록이 있으면 Firebase를 다시 읽지 않고 바로 다시 그림 (필터를 바꿀 때와 같은 속도)
+    // 아직 한 번도 못 불러왔거나 일부만 불러와진 상태일 때만 새로 불러옴
+    const total = Object.keys(cachedMembers || {}).length;
+    if (Array.isArray(_lastMemberData) && _lastMemberData.length && _lastMemberData.length === total) _renderMemberListView();
+    else loadMemberList('');
   }
   window.resetMemberSearch = resetMemberSearch;
+
+  // 새로고침: 필터·정렬·검색어는 그대로 두고 회원 정보만 Firebase에서 다시 불러옴 (다른 기기에서 바뀐 내용 확인용)
+  let _memberRefreshing = false;
+  function refreshMemberList() {
+    if (_memberRefreshing) return;
+    _memberRefreshing = true;
+    const btn = document.getElementById('member-refresh-btn');
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '불러오는 중...'; }
+    // 불러오기에 실패하면 목록이 텅 비어버릴 수 있어서, 이전 데이터를 따로 보관해뒀다가 되돌림
+    const prevData = _lastMemberData, prevCache = cachedMembers;
+    const restore = () => { _lastMemberData = prevData; cachedMembers = prevCache; try { _renderMemberListView(); } catch (e) {} };
+    Promise.resolve()
+      .then(() => loadMemberList(''))
+      .then(() => {
+        if (prevData && prevData.length && (!_lastMemberData || !_lastMemberData.length || !Object.keys(cachedMembers || {}).length)) {
+          restore();
+          showToast('불러오지 못했어요. 기존 목록은 그대로예요. 잠시 후 다시 눌러주세요.', 'error');
+          return;
+        }
+        showToast('✅ 최신 회원 정보를 불러왔어요.', 'success');
+      })
+      .catch(e => { console.error('회원 새로고침 오류:', e); restore(); showToast('불러오지 못했어요. 기존 목록은 그대로예요. 잠시 후 다시 눌러주세요.', 'error'); })
+      .finally(() => {
+        _memberRefreshing = false;
+        const b2 = document.getElementById('member-refresh-btn');
+        if (b2) { b2.disabled = false; b2.textContent = label || '🔄 새로고침'; }
+      });
+  }
+  window.refreshMemberList = refreshMemberList;
 
   // ── 회원 상세 모달 ──
   function openMemberModal(phone, _prevStateOverride) {
