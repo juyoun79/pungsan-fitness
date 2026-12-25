@@ -6281,6 +6281,14 @@
           if (btn) { btn.textContent = '로그인'; btn.disabled = false; }
           localStorage.setItem('current_user', ADMIN_ID);
           sessionStorage.setItem('session_user', ADMIN_ID);
+          // 자동 로그인: 비밀번호가 바뀌면 풀리도록 해시값을 함께 저장. 체크 안 하면 이전 자동 로그인 기록은 정리
+          if (document.getElementById('auto-login').checked) {
+            localStorage.setItem('auto_login_user', ADMIN_ID);
+            localStorage.setItem('admin_auto_pw', hashPw(pw));
+          } else {
+            localStorage.removeItem('auto_login_user');
+            localStorage.removeItem('admin_auto_pw');
+          }
           localStorage.removeItem('kiosk_active'); // 방금 비밀번호로 직접 로그인했으니, 이전에 남아있던 키오스크 상태 표시는 정리
           loadAdminDashboard();
           showScreen('screen-admin');
@@ -6324,6 +6332,8 @@
         sessionStorage.setItem('session_user', id);
         if (document.getElementById('auto-login').checked) {
           localStorage.setItem('auto_login_user', id);
+        } else if (localStorage.getItem('auto_login_user') === ADMIN_ID) {
+          localStorage.removeItem('auto_login_user');
         }
         const memberName = user.name || id;
         localStorage.setItem('name_' + id, memberName);
@@ -6385,6 +6395,8 @@
         sessionStorage.setItem('session_user', id); // 새로고침 세션 유지
         if (document.getElementById('auto-login').checked) {
           localStorage.setItem('auto_login_user', id);
+        } else if (localStorage.getItem('auto_login_user') === ADMIN_ID) {
+          localStorage.removeItem('auto_login_user');
         }
         const memberName = snap.val().name || id;
         localStorage.setItem('name_' + id, memberName);
@@ -9438,12 +9450,33 @@
 
       // 관리자면 관리자 화면으로
       if (userId === ADMIN_ID) {
-        loadAdminDashboard();
-        showScreen('screen-admin');
-        // 새로고침 직전에 키오스크 상태였으면, 비밀번호 확인 없이 관리자 화면이 그대로 보이지 않도록 키오스크 화면으로 복귀
-        if (localStorage.getItem('kiosk_active') === '1' && typeof openKiosk === 'function') {
-          openKiosk();
-        }
+        let entered = false;
+        const enterAdmin = () => {
+          // 확인을 기다리는 사이 직접 로그인/로그아웃했으면 건드리지 않음
+          if (entered || localStorage.getItem('current_user') !== ADMIN_ID) return;
+          if (document.getElementById('screen-admin').classList.contains('active')) return;
+          entered = true;
+          loadAdminDashboard();
+          showScreen('screen-admin');
+          // 새로고침 직전에 키오스크 상태였으면, 비밀번호 확인 없이 관리자 화면이 그대로 보이지 않도록 키오스크 화면으로 복귀
+          if (localStorage.getItem('kiosk_active') === '1' && typeof openKiosk === 'function') {
+            openKiosk();
+          }
+        };
+        if (autoUser !== ADMIN_ID) { enterAdmin(); return; }
+
+        // 자동 로그인: 저장해둔 값이 현재 관리자 비밀번호와 같은지 확인 (응답이 없으면 5초 뒤 입장)
+        const fallback = setTimeout(enterAdmin, 5000);
+        db.ref('admin_config/pw').once('value').then(snap => {
+          clearTimeout(fallback);
+          if (localStorage.getItem('current_user') !== ADMIN_ID || localStorage.getItem('auto_login_user') !== ADMIN_ID) return;
+          if (localStorage.getItem('admin_auto_pw') === hashPw(String(snap.val() || 'admin123'))) { enterAdmin(); return; }
+          ['auto_login_user', 'admin_auto_pw', 'current_user', 'kiosk_active'].forEach(k => localStorage.removeItem(k));
+          sessionStorage.removeItem('session_user');
+          if (entered) { window.location.reload(); return; }
+          document.getElementById('auto-login').checked = false;
+          showToast('관리자 비밀번호가 변경됐어요. 다시 로그인해주세요.', 'error');
+        }).catch(() => { clearTimeout(fallback); enterAdmin(); });
         return;
       }
 
