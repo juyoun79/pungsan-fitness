@@ -6092,7 +6092,18 @@
         if (paidAmt > 0) events.push({ date: signDate, ts: (c.createdAt || 0), label: `${label} ${paidAmt.toLocaleString()}원 결제 (${_paymentMethodLabel(d) || '-'})` });
         if (d.unpaidSettledAt) events.push({ date: d.unpaidSettledAt, ts: (c.createdAt || 0) + 1, label: `💳 ${label} 미수금 정산 완료${d.unpaidSettleAmount ? ' (' + d.unpaidSettleAmount.toLocaleString() + '원)' : ''}` });
         if (d.refund) events.push({ date: d.refund.date || '', ts: d.refund.processedAt || 0, label: `↩️ ${label} 환불 · ${(d.refund.refundAmount || 0).toLocaleString()}원` });
-        if (d.activeHold) events.push({ date: d.activeHold.startDate || '', ts: d.activeHold.processedAt || 0, label: `⏸️ ${label} 휴회 시작 · ${d.activeHold.days || ''}일` });
+        const pushExt = h => {
+          let total = Number(h.plannedDays || h.days) || 0;
+          const exts = Object.values(h.extensions || {}).sort((a, b) => a.createdAt - b.createdAt);
+          total -= exts.reduce((s, x) => s + x.days, 0);
+          exts.forEach(x => { total += x.days; events.push({ date: x.date, ts: x.createdAt, label: `⏸️ ${label} 휴회 연장 · +${x.days}일 (총 ${total}일)` }); });
+        };
+        if (d.activeHold) {
+          const added = Object.values(d.activeHold.extensions || {}).reduce((s, x) => s + x.days, 0);
+          events.push({ date: d.activeHold.startDate || '', ts: d.activeHold.processedAt || 0, label: `⏸️ ${label} 휴회 시작 · ${(d.activeHold.days - added) || ''}일` });
+          pushExt(d.activeHold);
+        }
+        Object.values(d.holdHistory || {}).forEach(h => { if (h && h.extensions) pushExt(h); });
         _holdHistoryList(d).forEach(h => {
           events.push({ date: h.start, ts: h.createdAt, label: h.days > 0
             ? `⏸️ ${label} 휴회 · ${h.start.slice(5)} ~ ${h.last.slice(5)} (실제 ${h.days}일${h.planned && h.planned !== h.days ? ', 계획 ' + h.planned + '일' : ''})`
@@ -6275,6 +6286,15 @@
     return hold.newEndDate || null;
   }
 
+  // 휴회를 actualDays만 쓰고 끝낼 때의 종료일 = 현재 종료일 - 안 쉰 날수
+  // (현재 종료일에는 휴회 연장/전체 연장/정보 수정이 이미 반영돼 있어서, 휴회 전 날짜로 다시 계산하지 않음)
+  function _holdEndAfterUse(endDate, hold, actualDays) {
+    const unused = Math.max(0, (Number(hold.days) || 0) - actualDays);
+    const p = String(endDate || '').split('-').map(Number);
+    if (p.length !== 3 || p.some(isNaN)) return actualDays <= 0 ? hold.prevEndDate : hold.newEndDate;
+    return _isoDate(new Date(p[0], p[1] - 1, p[2] - unused));
+  }
+
   // 지금 실제로 "휴회중"인지 — 날짜로만 판단 (오늘이 마지막 휴회일을 지났으면 이미 끝난 것)
   function _isActivelyOnHold(data) {
     if (!data.activeHold) return false;
@@ -6292,8 +6312,9 @@
     upd[basePath + '/activeHold'] = null;
     upd[basePath + '/holdHistory/' + (hold.key || String(Date.now()))] = {
       startDate: hold.startDate, plannedDays: hold.days, actualDays: hold.days,
-      prevEndDate: hold.prevEndDate, resolvedEndDate: hold.newEndDate,
-      createdAt: hold.processedAt, resolvedAt: Date.now(), autoClosedByDate: true
+      prevEndDate: hold.prevEndDate, resolvedEndDate: data.endDate || hold.newEndDate,
+      createdAt: hold.processedAt, resolvedAt: Date.now(), autoClosedByDate: true,
+      extensions: hold.extensions || null
     };
     return upd;
   }
@@ -6892,7 +6913,8 @@
   async function cancelProcessedAction(type, phone, contractKey, progKey) {
     // 프로그램 변경/업그레이드는 새 계약까지 함께 정리해야 하므로 별도 로직 사용
     if (type === 'progChangeOut' || type === 'upgradeOut') { return _cancelChainedAction(type, phone, contractKey, progKey); }
-    showConfirm('정말 취소하시겠어요?\n원래 상태로 복원되고, 취소 기록은 남지 않아요.', async () => {
+    const holdNote = type === 'hold' ? '\n휴회를 연장했다면 처음 휴회와 연장이 모두 취소돼요.' : '';
+    showConfirm('정말 취소하시겠어요?\n원래 상태로 복원되고, 취소 기록은 남지 않아요.' + holdNote, async () => {
       try {
         const snap = await db.ref('contracts/' + phone + '/' + contractKey).once('value');
         if (!snap.exists()) { showToast('계약 정보를 찾을 수 없어요.', 'error'); return; }
@@ -6907,7 +6929,7 @@
 
         if (type === 'hold') {
           if (!data.activeHold) { showToast('휴회 정보가 없어요.', 'error'); return; }
-          updates[basePath + '/endDate'] = data.activeHold.prevEndDate;
+          updates[basePath + '/endDate'] = _holdEndAfterUse(data.endDate, data.activeHold, 0);
           updates[basePath + '/activeHold'] = null;
         } else if (type === 'refund') {
           if (!data.refund) { showToast('환불 정보가 없어요.', 'error'); return; }
@@ -7776,6 +7798,8 @@
       updates[basePath + '/cash'] = num('ei-cash');
       updates[basePath + '/card'] = num('ei-card');
       updates[basePath + '/transfer'] = num('ei-transfer');
+      const holdSnap = await db.ref(basePath + '/activeHold').once('value');
+      if (holdSnap.exists()) updates[basePath + '/activeHold/newEndDate'] = updates[basePath + '/endDate'];
       await db.ref().update(updates);
       _invalidateRevenueCache();
       document.getElementById('app-edit-modal')?.remove();
@@ -9711,7 +9735,7 @@
       }
       const items = _flattenContractItems(snap.val()).filter(it => _isItemEligible(it.data));
       if (items.length === 1) {
-        openHoldModal(phone, contractKey, items[0].progKey);
+        openHoldModal(phone, contractKey, items[0].progKey, items[0].pkgIndex);
       } else if (items.length > 1) {
         _showHoldItemPicker(phone, contractKey, items);
       } else {
@@ -9731,14 +9755,15 @@
       return `<label style="display:flex;align-items:center;gap:8px;width:100%;padding:12px;margin-bottom:8px;background:var(--bg,#f7f7f7);border:1px solid #e0e0e0;border-radius:10px;font-size:14px;color:var(--text,#1a1a1a);cursor:pointer;font-family:'Noto Sans KR',sans-serif;">
         <input type="checkbox" class="ph-pick-item" data-idx="${idx}" style="width:18px;height:18px;flex-shrink:0;">
         <span style="flex:1;">${label} · 종료일 ${it.data.endDate||'-'}</span>
+        <span style="flex-shrink:0;font-size:11px;font-weight:700;color:${_isActivelyOnHold(it.data) ? '#3b82f6' : '#888'};">${_isActivelyOnHold(it.data) ? '휴회중 ' + it.data.activeHold.days + '일' : '이용중'}</span>
       </label>`;
     }).join('');
     modal.innerHTML = `<div style="background:var(--bg,#fff);border-radius:16px;padding:24px;width:100%;max-width:300px;font-family:'Noto Sans KR',sans-serif;">
       <div style="font-size:14px;font-weight:700;margin-bottom:6px;color:var(--text,#1a1a1a);">정지/휴회할 프로그램을 선택하세요</div>
-      <div style="font-size:11.5px;color:#888;margin-bottom:14px;">2개 이상 선택하면 한번에 같이 휴회처리할 수 있어요</div>
+      <div style="font-size:11.5px;color:#888;margin-bottom:14px;">2개 이상 선택하면 한번에 처리할 수 있어요.<br>휴회중인 상품과 아닌 상품은 따로 신청해주세요.</div>
       ${itemRows}
       <button onclick="_holdPickerNext('${phone}','${contractKey}')"
-        style="width:100%;padding:11px;background:#3b82f6;border:none;border-radius:10px;font-size:14px;font-weight:700;color:white;cursor:pointer;font-family:'Noto Sans KR',sans-serif;margin-top:6px;">선택한 프로그램 휴회하기</button>
+        style="width:100%;padding:11px;background:#3b82f6;border:none;border-radius:10px;font-size:14px;font-weight:700;color:white;cursor:pointer;font-family:'Noto Sans KR',sans-serif;margin-top:6px;">선택한 프로그램 휴회 신청/연장</button>
       <button onclick="document.getElementById('app-hold-picker').remove()"
         style="width:100%;padding:10px;background:none;border:1px solid #e0e0e0;border-radius:10px;font-size:13px;color:#888;cursor:pointer;font-family:'Noto Sans KR',sans-serif;margin-top:8px;">취소</button>
     </div>`;
@@ -9749,21 +9774,25 @@
     const items = window._holdPickerItems || [];
     const checked = Array.from(document.querySelectorAll('.ph-pick-item:checked')).map(el => items[parseInt(el.dataset.idx)]);
     if (!checked.length) { showToast('하나 이상 선택해주세요.', 'error'); return; }
+    const heldCount = checked.filter(it => _isActivelyOnHold(it.data)).length;
+    if (heldCount && heldCount < checked.length) { showToast('휴회중인 상품과 아닌 상품은 따로 신청해주세요.', 'error'); return; }
     document.getElementById('app-hold-picker')?.remove();
-    if (checked.length === 1) {
-      openHoldModal(phone, contractKey, checked[0].progKey);
+    if (heldCount) {
+      _openHoldExtend(phone, contractKey, checked);
+    } else if (checked.length === 1) {
+      openHoldModal(phone, contractKey, checked[0].progKey, checked[0].pkgIndex);
     } else {
       window._multiHoldCtx = { phone, contractKey, items: checked };
       _renderMultiHoldForm();
     }
   }
 
-  function openHoldModal(phone, contractKey, progKey) {
+  function openHoldModal(phone, contractKey, progKey, pkgIndex) {
     document.getElementById('app-hold-picker')?.remove();
     db.ref('contracts/' + phone + '/' + contractKey).once('value').then(async snap => {
       if (!snap.exists()) { showToast('계약 정보를 찾을 수 없어요.', 'error'); return; }
       const items = _flattenContractItems(snap.val());
-      const item = items.find(it => it.progKey === progKey);
+      const item = items.find(it => it.progKey === progKey && (pkgIndex === undefined || it.pkgIndex === pkgIndex));
       if (!item) { showToast('해당 프로그램을 찾을 수 없어요.', 'error'); return; }
       if (!_isItemEligible(item.data)) { showToast('이미 처리된 프로그램이에요.', 'error'); return; }
       const basePath = item.pkgIndex === null
@@ -9771,7 +9800,7 @@
         : 'contracts/' + phone + '/' + contractKey + '/packages/' + item.pkgIndex + '/items/' + progKey;
       const expiredUpd = _buildExpiredHoldUpdate(basePath, item.data);
       if (expiredUpd) { await db.ref().update(expiredUpd); item.data.activeHold = null; }
-      if (_isActivelyOnHold(item.data)) { showToast('이미 휴회중인 프로그램이에요.', 'error'); return; }
+      if (_isActivelyOnHold(item.data)) { _openHoldExtend(phone, contractKey, [item]); return; }
       window._holdCtx = { phone, contractKey, progKey, item };
       _renderHoldForm();
     });
@@ -9833,7 +9862,7 @@
       if (!snap.exists()) { showToast('계약 정보를 찾을 수 없어요.', 'error'); return; }
       const contract = snap.val();
       const items = _flattenContractItems(contract);
-      const item = items.find(it => it.progKey === ctx.progKey);
+      const item = items.find(it => it.progKey === ctx.progKey && it.pkgIndex === ctx.item.pkgIndex);
       if (!item) { showToast('해당 프로그램을 찾을 수 없어요.', 'error'); return; }
       if (!_isItemEligible(item.data)) { showToast('이미 처리된 프로그램이에요.', 'error'); return; }
       const basePath = item.pkgIndex === null
@@ -9866,6 +9895,90 @@
       if (btn2) { btn2.disabled = false; btn2.textContent = '휴회 확정'; }
     }
   }
+
+  // ══════════════ 휴회 연장 (1개/여러 개) ══════════════
+  function _openHoldExtend(phone, contractKey, items) {
+    window._holdExtCtx = { phone, contractKey, items };
+    document.getElementById('app-hold-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'app-hold-modal';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px;overflow-y:auto;';
+    const rows = items.map((it, idx) => {
+      const h = it.data.activeHold;
+      const label = (REFUND_PROG_NAMES[it.progKey] || getProgLabel(it.progKey)) + (it.pkgName ? ' (📦 ' + it.pkgName + ')' : '');
+      return `<div style="font-size:12px;color:#888;padding:8px 0;border-bottom:1px solid #e5e5e5;line-height:1.7;">
+        <b style="color:var(--text,#1a1a1a);">${label}</b><br>
+        휴회 시작 ${h.startDate} · 현재 ${h.days}일 · 종료일 ${it.data.endDate || '-'}
+        <div id="hx-preview-${idx}" style="color:#3b82f6;font-weight:700;"></div>
+      </div>`;
+    }).join('');
+    modal.innerHTML = `<div style="background:var(--bg,#fff);border-radius:16px;padding:22px;width:100%;max-width:320px;max-height:90vh;overflow-y:auto;font-family:'Noto Sans KR',sans-serif;">
+      <div style="font-size:15px;font-weight:700;margin-bottom:10px;color:var(--text,#1a1a1a);">⏸️ 휴회 연장${items.length > 1 ? ' (' + items.length + '개 한번에)' : ''}</div>
+      <div style="font-size:12px;color:#888;margin-bottom:4px;">추가할 일수</div>
+      <input id="hx-days" type="number" min="1" value="7" oninput="_onHoldExtendChange()"
+        style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #e0e0e0;border-radius:8px;font-size:14px;margin-bottom:8px;font-family:'Noto Sans KR',sans-serif;">
+      <div style="margin-bottom:14px;">${rows}</div>
+      <div style="display:flex;gap:10px;">
+        <button onclick="document.getElementById('app-hold-modal').remove()" style="flex:1;padding:12px;background:none;border:1px solid #e0e0e0;border-radius:10px;font-size:14px;font-weight:700;color:#888;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">취소</button>
+        <button id="hx-confirm-btn" onclick="_confirmHoldExtend()" style="flex:1;padding:12px;background:#3b82f6;border:none;border-radius:10px;font-size:14px;font-weight:700;color:white;cursor:pointer;font-family:'Noto Sans KR',sans-serif;">연장 확정</button>
+      </div></div>`;
+    document.body.appendChild(modal);
+    _onHoldExtendChange();
+  }
+
+  function _onHoldExtendChange() {
+    const ctx = window._holdExtCtx;
+    const add = parseInt(document.getElementById('hx-days')?.value) || 0;
+    if (!ctx) return;
+    ctx.items.forEach((it, idx) => {
+      const el = document.getElementById('hx-preview-' + idx);
+      if (!el) return;
+      const h = it.data.activeHold;
+      const newEnd = _addDaysToDate(it.data.endDate, add);
+      if (add < 1 || !newEnd) { el.textContent = ''; return; }
+      const total = Number(h.days) + add;
+      el.innerHTML = '총 휴회 ' + h.days + '일 → ' + total + '일<br>휴회 끝나는 날 ' + _holdLastDay({ startDate: h.startDate, days: total }) + '<br>새 회원권 종료일 ' + newEnd;
+    });
+  }
+
+  async function _confirmHoldExtend() {
+    const ctx = window._holdExtCtx;
+    if (!ctx) return;
+    const add = Number(document.getElementById('hx-days')?.value);
+    if (!Number.isInteger(add) || add < 1) { showToast('추가할 일수를 1일 이상 입력해주세요.', 'error'); return; }
+    const btn = document.getElementById('hx-confirm-btn');
+    if (btn) { if (btn.disabled) return; btn.disabled = true; btn.textContent = '처리 중...'; }
+    const fail = msg => { showToast(msg, 'error'); if (btn) { btn.disabled = false; btn.textContent = '연장 확정'; } };
+    try {
+      const snap = await db.ref('contracts/' + ctx.phone + '/' + ctx.contractKey).once('value');
+      if (!snap.exists()) return fail('계약 정보를 찾을 수 없어요.');
+      const freshItems = _flattenContractItems(snap.val());
+      const updates = {};
+      const now = Date.now();
+      for (const it of ctx.items) {
+        const fresh = freshItems.find(x => x.progKey === it.progKey && x.pkgIndex === it.pkgIndex);
+        if (!fresh || !_isItemEligible(fresh.data) || !_isActivelyOnHold(fresh.data)) return fail('휴회 상태가 바뀌었어요. 창을 닫고 다시 눌러주세요.');
+        const newEnd = _addDaysToDate(fresh.data.endDate, add);
+        if (!newEnd) return fail('종료일이 없어 연장할 수 없어요.');
+        const basePath = it.pkgIndex === null
+          ? 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/programs/' + it.progKey
+          : 'contracts/' + ctx.phone + '/' + ctx.contractKey + '/packages/' + it.pkgIndex + '/items/' + it.progKey;
+        updates[basePath + '/endDate'] = newEnd;
+        updates[basePath + '/activeHold/days'] = Number(fresh.data.activeHold.days) + add;
+        updates[basePath + '/activeHold/newEndDate'] = newEnd;
+        updates[basePath + '/activeHold/extensions/' + now] = { days: add, date: _todayISO(), createdAt: now };
+      }
+      await db.ref().update(updates);
+      document.getElementById('app-hold-modal')?.remove();
+      showToast('✅ 휴회 ' + add + '일 연장 완료!', 'success');
+      _renderMdContracts(ctx.phone);
+      try { _renderMdClassStatus(ctx.phone, cachedMembers[ctx.phone]); } catch(e) { console.error('회원권현황 갱신 오류(무시):', e); }
+    } catch(e) {
+      fail('휴회 연장 실패: ' + e.message);
+    }
+  }
+  window._onHoldExtendChange = _onHoldExtendChange;
+  window._confirmHoldExtend = _confirmHoldExtend;
 
   window.startHold = startHold;
   window.openHoldModal = openHoldModal;
@@ -16625,13 +16738,23 @@
         '이 일괄연장(총 ' + (log.memberCount||0) + '명, ' + (log.days||0) + '일)을 되돌릴까요?\n\n' +
         '⚠️ 그 사이에 개별 회원 정보를 따로 수정(환불/재계약 등)했다면, 그 부분은 되돌리기에 반영되지 않을 수 있어요.',
         () => {
-          const reverseUpdates = {};
-          details.forEach(d => {
-            if (d.path) reverseUpdates[d.path + '/endDate'] = d.oldEnd;
-            if (d.holdPath) reverseUpdates[d.holdPath] = d.oldHoldEnd;
-            if (d.lockerPath) reverseUpdates[d.lockerPath] = d.oldEnd;
-          });
-          db.ref().update(reverseUpdates).then(() => {
+          db.ref('contracts').once('value').then(cSnap => {
+            const all = cSnap.val() || {};
+            const reverseUpdates = {};
+            details.forEach(d => {
+              if (!d.path) return;
+              const item = d.path.split('/').slice(1).reduce((o, k) => (o == null ? o : o[k]), all);
+              if (!item || !item.endDate) return; // 그 사이 삭제된 항목은 건너뜀
+              const added = _dateDiffDays(d.newEnd, d.oldEnd);
+              const restored = _addDaysToDate(item.endDate, -added);
+              if (!restored) return;
+              reverseUpdates[d.path + '/endDate'] = restored;
+              // 끝난 휴회는 다시 만들지 않고, 지금 진행중인 휴회만 맞춤
+              if (item.activeHold) reverseUpdates[d.path + '/activeHold/newEndDate'] = restored;
+              if (d.lockerPath) reverseUpdates[d.lockerPath] = restored;
+            });
+            return db.ref().update(reverseUpdates);
+          }).then(() => {
             return db.ref('bulk_extend_logs/' + logKey + '/reverted').set(true);
           }).then(() => {
             showToast('✅ 되돌리기 완료!', 'success');
@@ -24897,26 +25020,18 @@ async function _resolveHoldsAndCheckEligibility(phone) {
       let data = it.data;
 
       // 휴회중인데 출석함 → "실제로 쉰 날수"만큼만 휴회 인정하고 자동해제 (단, 계획된 휴회일수를 넘지는 않음 — 늦게 와도 그 이상 늘어나지 않음)
-      if (data.activeHold) {
+      // 시작일 전(예약)인 휴회는 출석해도 그대로 둠
+      if (data.activeHold && !(data.activeHold.startDate > todayISO)) {
         const hold = data.activeHold;
         const rawDays = Math.max(0, _dateDiffDays(todayISO, hold.startDate));
         const actualDays = Math.min(hold.days, rawDays);
-        let newEnd;
-        if (actualDays <= 0) {
-          newEnd = hold.prevEndDate; // 휴회 시작일 당일/이전 출석 → 휴회 전 원래 종료일로 완전복구
-        } else if (actualDays >= hold.days) {
-          newEnd = hold.newEndDate; // 예정된 휴회기간을 다 썼거나 그 이후에 옴 → 원래 계획했던 종료일 그대로
-        } else {
-          const d = new Date(hold.prevEndDate);
-          d.setDate(d.getDate() + actualDays);
-          newEnd = _isoDate(d);
-        }
+        const newEnd = _holdEndAfterUse(data.endDate, hold, actualDays);
         updates[basePath + '/endDate'] = newEnd;
         updates[basePath + '/activeHold'] = null;
         updates[basePath + '/holdHistory/' + (hold.key || String(Date.now()))] = {
           startDate: hold.startDate, plannedDays: hold.days, actualDays,
           prevEndDate: hold.prevEndDate, resolvedEndDate: newEnd,
-          createdAt: hold.processedAt, resolvedAt: Date.now()
+          createdAt: hold.processedAt, resolvedAt: Date.now(), extensions: hold.extensions || null
         };
         data = Object.assign({}, data, { endDate: newEnd, activeHold: null });
         resolvedMsg = '⏸️ 휴회가 해제됐어요 (실제 ' + actualDays + '일 휴회)';
